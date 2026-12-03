@@ -440,6 +440,8 @@ def compute_map_kernel(
     return kernel
 
 
+BIN_TOD_INTO_MAP_N_STEPS = 6
+
 @register_routine
 class BinTODIntoMap(DataRoutine):
     """Bin time-ordered data into a map based on telescope pointing information.
@@ -635,6 +637,20 @@ class BinTODIntoMap(DataRoutine):
         inputs: list[str],
         context: TaskContext | None = None,
     ):
+        step = 0
+        n_steps = BIN_TOD_INTO_MAP_N_STEPS
+
+        if context is not None:
+            context.progress(
+                step,
+                minimum=0,
+                maximum=n_steps,
+                label=(
+                    f'{self.name}: Initializing datasets...'
+                )
+            )
+            context.check_cancelled()
+
         dpix = self.params['dpix']
         beam_map_mode = self.params['beam_map_mode']
         n_pix_x, n_pix_y, map_az, map_za = get_map_size(
@@ -683,8 +699,21 @@ class BinTODIntoMap(DataRoutine):
 
         chanmask = pdata.chanmask[:]
 
+
         # Compute NETD values
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=n_steps,
+                label=(
+                    f'{self.name}: Computing NETD values...'
+                )
+            )
+            context.check_cancelled()
         _logger.info(f'{self.name}: Computing netd...')
+
         hp_filter_freq = self.params['hp_filter_freq']
         lp_filter_freq = self.params['lp_filter_freq']
         for i_chan in range(pdata.n_chan):
@@ -706,8 +735,19 @@ class BinTODIntoMap(DataRoutine):
                         i_chan, i_tone_relative
                     )
                     netd[i_tone_absolute] = np.sqrt(np.median(this_psd[valid_freq]))
-
         _logger.info(f'{self.name}: Done computing netd')
+
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=n_steps,
+                label=(
+                    f'{self.name}: Determining tones to map...'
+                )
+            )
+            context.check_cancelled()
 
         # Get rid of tones with bad weights
         if not beam_map_mode:
@@ -743,6 +783,18 @@ class BinTODIntoMap(DataRoutine):
 
         # Create map
         _logger.info(f'{self.name}: Creating map...')
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=n_steps,
+                label=(
+                    f'{self.name}: Binning data into map pixels...'
+                )
+            )
+            context.check_cancelled()
+
         for n_loop, i_tone_absolute in enumerate(tones_to_map):
             if n_loop == np.size(tones_to_map) // 2:
                 _logger.info(f'{self.name}: Halfway done creating map...')
@@ -818,6 +870,17 @@ class BinTODIntoMap(DataRoutine):
 
         # Create kernel and convolve with map to get more accurate values for pixels
         # with few hits.
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=n_steps,
+                label=(
+                    f'{self.name}: Applying blur kernel...'
+                )
+            )
+            context.check_cancelled()
         r0 = self.params['r0']
         if r0 > 0:
             kernel = compute_map_kernel(r0=r0, dpix=dpix, sigma=self.params['sigma'])
@@ -830,6 +893,17 @@ class BinTODIntoMap(DataRoutine):
                         hits_map[i_chan, map_idx], kernel, mode='same'
                     )
 
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=n_steps,
+                label=(
+                    f'{self.name}: Creating averaged maps...'
+                )
+            )
+            context.check_cancelled()
         if not beam_map_mode:
             pdata.set_chanmask(chanmask)
         pdata['map/hits_map'][:] = hits_map
