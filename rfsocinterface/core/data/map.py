@@ -1233,7 +1233,7 @@ class PlotMap(DataRoutine):
             context.check_cancelled()
         if reset_arrays:
             self._get_combined_map(pdata, inputs)
-        fig = self._plot(pdata)
+        fig = self._plot(pdata, context=context)
 
         created = {'input': self.produces} if reset_arrays else {}
         return RoutineResult(
