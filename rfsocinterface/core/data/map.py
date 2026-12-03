@@ -477,6 +477,7 @@ class BinTODIntoMap(DataRoutine):
 
     name = 'BinTODIntoMap'
     version = '4.2.1'
+    progress_weight = 2.0
 
     produces: ClassVar[set] = {
         '/map/',
@@ -1869,6 +1870,7 @@ class BinTODIntoVideo(DataRoutine):
 
     name = 'BinTODIntoVideo'
     version = '3.2.1'
+    progress_weight = 3.0
 
     produces: ClassVar[set] = {
         '/video',
@@ -2575,6 +2577,7 @@ class AnimateVideo(DataRoutine):
 
     name = 'AnimateVideo'
     version = '2.1.0'
+    progress_weight = 4.0
 
     requires: ClassVar[set] = {
         '/video',

@@ -186,18 +186,18 @@ if __name__ == '__main__':
         hp_filter,
         lp_filter,
         clean_tod,
-        # bin_tod_to_map,
-        # plot_map_routine,
-        bin_tod_to_video,
-        animate_video,
+        bin_tod_to_map,
+        plot_map_routine,
+        # bin_tod_to_video,
+        # animate_video,
     ])
 
-    # date = '20260820'  # For testing normal maps
-    # setnum = 1005
+    date = '20260820'  # For testing normal maps
+    setnum = 1005
     # date = '20260710'  # For testing beammaps
     # setnum = 1006
-    date = '20260917'  # For testing video
-    setnum = 1007
+    # date = '20260917'  # For testing video
+    # setnum = 1007
     # date = '20261001'  # For testing normal maps
     # setnum = 1006
 

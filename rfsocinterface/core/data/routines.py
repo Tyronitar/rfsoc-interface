@@ -533,6 +533,7 @@ class CutoffFilter(DataRoutine):
 
     name = 'CutoffFilter'
     version = '2.0.0'
+    progress_weight = 0.5
 
     def __init__(
         self,
@@ -949,6 +950,7 @@ class CleanTOD(DataRoutine):
 
     name = 'CleanTOD'
     version = '1.2.0'
+    progress_weight = 0.5
 
     def __init__(self, dataset: Literal['data_mK', 'data_freq'] = 'data_mK'):
         """Initialize the CleanTOD routine.
