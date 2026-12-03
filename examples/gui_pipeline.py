@@ -129,7 +129,7 @@ if __name__ == '__main__':
     lp_filter_freq = 15
     hp_filter_freq = 0.03
 
-    ds_factor = 5
+    ds_factor = 10
 
     dataset = 'data_freq'
     datasets = ['.*/data_freq_diss']
@@ -147,7 +147,7 @@ if __name__ == '__main__':
     bin_tod_to_map = BinTODIntoMap(
         hp_filter_freq=hp_filter_freq,
         lp_filter_freq=lp_filter_freq,
-        beam_map_mode=True,
+        beam_map_mode=False,
         dataset=dataset,
         az_trim=0,
         za_trim=0,
@@ -155,7 +155,7 @@ if __name__ == '__main__':
         r0=0.0,
     )
     plot_map_routine = PlotMap(
-        show=True,
+        show=False,
         # max_abs_threshold=0.4,
         keep_figure_open=False,
         channel=None,
@@ -171,7 +171,7 @@ if __name__ == '__main__':
         lp_filter,
         clean_tod,
         bin_tod_to_map,
-        # plot_map_routine,
+        plot_map_routine,
     ])
 
     date = '20260820'  # For testing normal maps

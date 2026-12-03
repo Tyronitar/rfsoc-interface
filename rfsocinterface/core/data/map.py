@@ -442,6 +442,7 @@ def compute_map_kernel(
 
 BIN_TOD_INTO_MAP_N_STEPS = 6
 
+
 @register_routine
 class BinTODIntoMap(DataRoutine):
     """Bin time-ordered data into a map based on telescope pointing information.
@@ -631,7 +632,7 @@ class BinTODIntoMap(DataRoutine):
             good_samples[i_chan] = this_good_samples
 
     @typing.override
-    def _run(
+    def _run(  # noqa: PLR0915
         self,
         pdata: ProcessedData,
         inputs: list[str],
@@ -645,9 +646,7 @@ class BinTODIntoMap(DataRoutine):
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(
-                    f'{self.name}: Initializing datasets...'
-                )
+                label=(f'{self.name}: Initializing datasets...'),
             )
             context.check_cancelled()
 
@@ -699,7 +698,6 @@ class BinTODIntoMap(DataRoutine):
 
         chanmask = pdata.chanmask[:]
 
-
         # Compute NETD values
         if context is not None:
             step += 1
@@ -707,9 +705,7 @@ class BinTODIntoMap(DataRoutine):
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(
-                    f'{self.name}: Computing NETD values...'
-                )
+                label=(f'{self.name}: Computing NETD values...'),
             )
             context.check_cancelled()
         _logger.info(f'{self.name}: Computing netd...')
@@ -743,9 +739,7 @@ class BinTODIntoMap(DataRoutine):
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(
-                    f'{self.name}: Determining tones to map...'
-                )
+                label=(f'{self.name}: Determining tones to map...'),
             )
             context.check_cancelled()
 
@@ -789,9 +783,7 @@ class BinTODIntoMap(DataRoutine):
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(
-                    f'{self.name}: Binning data into map pixels...'
-                )
+                label=(f'{self.name}: Binning data into map pixels...'),
             )
             context.check_cancelled()
 
@@ -876,9 +868,7 @@ class BinTODIntoMap(DataRoutine):
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(
-                    f'{self.name}: Applying blur kernel...'
-                )
+                label=(f'{self.name}: Applying blur kernel...'),
             )
             context.check_cancelled()
         r0 = self.params['r0']
@@ -899,9 +889,7 @@ class BinTODIntoMap(DataRoutine):
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(
-                    f'{self.name}: Creating averaged maps...'
-                )
+                label=(f'{self.name}: Creating averaged maps...'),
             )
             context.check_cancelled()
         if not beam_map_mode:
@@ -1058,6 +1046,9 @@ def get_required_map_datasets(
             f'got {type(channel)}.'
         )
     return map_dsets
+
+
+PLOT_MAP_N_STEPS = 9
 
 
 @register_routine
@@ -1222,7 +1213,24 @@ class PlotMap(DataRoutine):
     def _run(
         self, pdata: ProcessedData, inputs: set[str], context: TaskContext | None = None
     ):
+        if context is not None:
+            context.progress(
+                0,
+                minimum=0,
+                maximum=PLOT_MAP_N_STEPS,
+                label=(f'{self.name}: Initializing datasets...'),
+            )
+            context.check_cancelled()
         reset_arrays = self._intialize_arrays(pdata)
+
+        if context is not None:
+            context.progress(
+                1,
+                minimum=0,
+                maximum=PLOT_MAP_N_STEPS,
+                label=(f'{self.name}: Getting flagged maps...'),
+            )
+            context.check_cancelled()
         if reset_arrays:
             self._get_combined_map(pdata, inputs)
         fig = self._plot(pdata)
@@ -1384,7 +1392,9 @@ class PlotMap(DataRoutine):
             '/map/plotting/map_good_cov', data=np.append(map_goodcov_1, map_goodcov_2)
         )
 
-    def _plot(self, pdata: ProcessedData) -> Figure | None:  # noqa: PLR0912, PLR0915
+    def _plot(  # noqa: PLR0912, PLR0915
+        self, pdata: ProcessedData, context: TaskContext | None = None
+    ) -> Figure | None:
         """Plot the maps using matplotlib.
 
         Plot will have 4 subplots: V-Pol map, H-Pol map, total map, and the optical
@@ -1422,6 +1432,15 @@ class PlotMap(DataRoutine):
         valid_netd_2 = np.argwhere(netd_2 > 0)
 
         # Optical Image
+        step = 2
+        if context is not None:
+            context.progress(
+                step,
+                minimum=0,
+                maximum=PLOT_MAP_N_STEPS,
+                label=(f'{self.name}: Loading and aligning optical image...'),
+            )
+            context.check_cancelled()
         tel_start = pdata.get_initial_telescope_position()
         optical_image = get_scaled_optical_image(
             dpix,
@@ -1449,6 +1468,22 @@ class PlotMap(DataRoutine):
                 xlim = (min(map_az), max(map_az))
             if ylim is None:
                 ylim = (max(map_za), min(map_za))
+
+        # Create degraded optical image
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=PLOT_MAP_N_STEPS,
+                label=(f'{self.name}: Degrading optical image...'),
+            )
+            context.check_cancelled()
+        sigma = SKIPR_PSF_SIGMA / OPTCAM_DPIX
+        blurred_optical_image = apply_gaussian_blur(
+            optical_image,
+            (sigma, sigma, 0),
+        )
 
         max_abs_threshold = self.params['max_abs_threshold']
         vmin = self.params['vmin']
@@ -1491,6 +1526,15 @@ class PlotMap(DataRoutine):
         t0 = time.asctime(time.localtime(pdata.get_timestamp(0)[0] - 7500))
         vis = pdata.optical_visibility[()]
 
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=PLOT_MAP_N_STEPS,
+                label=(f'{self.name}: Creating figure...'),
+            )
+            context.check_cancelled()
         # TODO: Make figure size change based on the size of the map
         layout = self.params['layout']
         figsize = self.params['figsize']
@@ -1565,6 +1609,15 @@ class PlotMap(DataRoutine):
         ax_degraded = axes['degraded']
 
         # Vertical polarization
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=PLOT_MAP_N_STEPS,
+                label=(f'{self.name}: Plotting V-pol map...'),
+            )
+            context.check_cancelled()
         im = ax_vpol.imshow(
             np.transpose(map_val[0]) if old_format else map_val[0],
             extent=extent,
@@ -1582,6 +1635,15 @@ class PlotMap(DataRoutine):
         )
 
         # Horizontal polarization
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=PLOT_MAP_N_STEPS,
+                label=(f'{self.name}: Plotting H-pol map...'),
+            )
+            context.check_cancelled()
         im = ax_hpol.imshow(
             np.transpose(map_val[1]) if old_format else map_val[1],
             extent=extent,
@@ -1599,6 +1661,15 @@ class PlotMap(DataRoutine):
         )
 
         # Total signal
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=PLOT_MAP_N_STEPS,
+                label=(f'{self.name}: Plotting total signal map...'),
+            )
+            context.check_cancelled()
         im = ax_total.imshow(
             np.transpose(total_map) if old_format else total_map,
             extent=extent,
@@ -1616,6 +1687,15 @@ class PlotMap(DataRoutine):
         )
 
         # Optical image outline for mm maps
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=PLOT_MAP_N_STEPS,
+                label=(f'{self.name}: Plotting optical image...'),
+            )
+            context.check_cancelled()
         show_optical_overlay = self.params['show_optical_overlay']
         if not crop_to_optical and show_optical_overlay:
             for ax in [ax_vpol, ax_hpol, ax_total]:
@@ -1666,11 +1746,15 @@ class PlotMap(DataRoutine):
             ax_optical.yaxis.set_tick_params(labelleft=True)
 
         # Blurred optical image
-        sigma = SKIPR_PSF_SIGMA / OPTCAM_DPIX
-        blurred_optical_image = apply_gaussian_blur(
-            optical_image,
-            (sigma, sigma, 0),
-        )
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=PLOT_MAP_N_STEPS,
+                label=(f'{self.name}: Plotting degraded optical image...'),
+            )
+            context.check_cancelled()
         im = ax_degraded.imshow(
             blurred_optical_image,
             extent=extent,
