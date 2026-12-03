@@ -1559,6 +1559,70 @@ def load_mp4_ffmpeg(
     return np.frombuffer(raw_video, np.uint8).reshape([-1, *shape, 3])
 
 
+def iter_mp4_frames_ffmpeg(
+    video_path: str | Path,
+    pixel_format: str = 'rgb24',
+    shape: tuple[int, int] | None = None,
+) -> Iterator[npt.NDArray]:
+    """Execute ffmpeg to stream an mp4 video one frame at a time.
+
+    Unlike `load_mp4_ffmpeg`, only a single decoded frame is held in memory at once,
+    so this is suitable for long or high resolution videos. Stopping iteration early
+    terminates the ffmpeg process.
+
+    Arguments:
+        video_path (str | Path): Path to the video file.
+        pixel_format (str, optional): The pixel format of the video. Defaults to
+            'rgb24'.
+        shape (tuple[int, int], optional): The height and widht of the output frames.
+            If `None` will attempt to determine the shape with ffprobe. Defaults to
+            `None`.
+
+    Yields:
+        npt.NDArray: Each frame of the video as a read-only numpy array with shape
+            (height, width, 3).
+
+    Raises:
+        RuntimeError: If no shape was provided and ffprobe was unable to determine the
+            shape.
+    """
+    if shape is None:
+        shape = get_video_size_ffprobe(video_path)
+        if shape is None:
+            raise RuntimeError(
+                f'Unable to automatically determine shape of mp4 video "{video_path}"'
+            )
+    frame_shape = (*shape, 3)
+    frame_bytes = int(np.prod(frame_shape))
+    cmd = [
+        'ffmpeg',
+        '-i',
+        str(video_path),
+        '-f',
+        'rawvideo',
+        '-pix_fmt',
+        pixel_format,
+        '-',
+    ]
+    # stderr is discarded rather than piped: an unread stderr pipe can fill up and
+    # deadlock ffmpeg while we are only reading stdout.
+    process = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=frame_bytes
+    )
+    assert process.stdout is not None
+    try:
+        while True:
+            raw_frame = process.stdout.read(frame_bytes)
+            if len(raw_frame) < frame_bytes:
+                break
+            yield np.frombuffer(raw_frame, np.uint8).reshape(frame_shape)
+    finally:
+        process.stdout.close()
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
 #
 # Typing Utils
 #

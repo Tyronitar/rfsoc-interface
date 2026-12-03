@@ -164,22 +164,40 @@ if __name__ == '__main__':
         # vmax=400,
         overwrite=True,
         )
+    bin_tod_to_video = BinTODIntoVideo(
+        hp_filter_freq=hp_filter_freq,
+        lp_filter_freq=lp_filter_freq,
+        dataset=dataset,
+        block_size_s=0.1,
+        dpix=0.04,
+        az_trim=0,
+        za_trim=0,
+        # overwrite=False,
+        # show=True,
+        # savefile='test.gif',
+    )
+    animate_video = AnimateVideo(
+        # vmin=-400,
+        # vmax=400,
+    )
 
     pipeline = Pipeline([
         noise_removal,
         hp_filter,
         lp_filter,
         clean_tod,
-        bin_tod_to_map,
-        plot_map_routine,
+        # bin_tod_to_map,
+        # plot_map_routine,
+        bin_tod_to_video,
+        animate_video,
     ])
 
-    date = '20260820'  # For testing normal maps
-    setnum = 1005
+    # date = '20260820'  # For testing normal maps
+    # setnum = 1005
     # date = '20260710'  # For testing beammaps
     # setnum = 1006
-    # date = '20260917'  # For testing video
-    # setnum = 1007
+    date = '20260917'  # For testing video
+    setnum = 1007
     # date = '20261001'  # For testing normal maps
     # setnum = 1006
 

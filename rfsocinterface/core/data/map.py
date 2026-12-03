@@ -52,7 +52,7 @@ from rfsocinterface.core.utils import (
     convert_path,
     ensure_path,
     gaussian_filter,
-    load_mp4_ffmpeg,
+    iter_mp4_frames_ffmpeg,
 )
 
 _logger = logging.getLogger(__name__)
@@ -253,6 +253,8 @@ def get_scaled_optical_image(
     optcam_height_pixels: int = OPTCAM_HEIGHT_PIXELS,
     optcam_width_pixels: int = OPTCAM_WIDTH_PIXELS,
     telescope_start_position: tuple[float, float] | None = None,
+    *,
+    warn_missing_position: bool = True,
 ) -> npt.NDArray:
     """Scale the optical image to match the pixel scale of the map.
 
@@ -283,6 +285,9 @@ def get_scaled_optical_image(
             zentih angle of the telescope's boresight at the time of collecting the
             optical image. If `None`, image is placed relative to the center of the map.
             This can result in alignment issues. Defaults to `None`.
+        warn_missing_position (bool, optional): Whether to log a warning when
+            `telescope_start_position` is `None`. Useful to avoid repeating the
+            warning when scaling a video frame by frame. Defaults to `True`.
     """
     if telescope_start_position is not None:
         center_az = telescope_start_position[0] + optcam_offset_az_deg
@@ -296,11 +301,12 @@ def get_scaled_optical_image(
         )
         return full_image
 
-    _logger.warning(
-        'Telescope start position not provided. '
-        'Placing optical image relative to center of map. '
-        'This may result in alignment issues.'
-    )
+    if warn_missing_position:
+        _logger.warning(
+            'Telescope start position not provided. '
+            'Placing optical image relative to center of map. '
+            'This may result in alignment issues.'
+        )
     opt_npix_per_tel_npix = dpix / optcam_pix_size_degrees
     opt_npix_az = int(map_az.size * opt_npix_per_tel_npix / 2) * 2
     opt_npix_za = int(map_za.size * opt_npix_per_tel_npix / 2) * 2
@@ -1827,6 +1833,9 @@ class PlotMap(DataRoutine):
         return fig
 
 
+BIN_TOD_INTO_VIDEO_STEPS = 11
+
+
 @register_routine
 class BinTODIntoVideo(DataRoutine):
     """Create a video of the map evolution over time.
@@ -2067,7 +2076,11 @@ class BinTODIntoVideo(DataRoutine):
         )
         return n_blocks, blocks
 
-    def _compute_new_maps(self, pdata: ProcessedData):  # noqa: PLR0912, PLR0915
+    def _compute_new_maps(  # noqa: PLR0912, PLR0915
+        self, pdata: ProcessedData, context: TaskContext | None = None
+    ):
+        step = 0
+
         dpix = self.params['dpix']
         beam_map_mode = self.params['beam_map_mode']
         block_size_s = self.params['block_size_s']
@@ -2083,6 +2096,14 @@ class BinTODIntoVideo(DataRoutine):
         n_maps = N_POLARIZATION if not beam_map_mode else pdata.total_tones
 
         # Determine optical video dimenmsions before intiializing arryas
+        if context is not None:
+            context.progress(
+                step,
+                minimum=0,
+                maximum=BIN_TOD_INTO_VIDEO_STEPS,
+                label=(f'{self.name}: Determining optical video dimensions...'),
+            )
+            context.check_cancelled()
         tel_start_pos = pdata.get_initial_telescope_position()
         if np.size(pdata.optical_image) == 0:
             optical_image_shape = (0, 0, 0)
@@ -2096,22 +2117,45 @@ class BinTODIntoVideo(DataRoutine):
             )
             optical_image_shape = scaled_optical_image.shape
 
+        # Load optical video
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=BIN_TOD_INTO_VIDEO_STEPS,
+                label=(f'{self.name}: Loading optical video...'),
+            )
+            context.check_cancelled()
+        # The full optical video can be many GB once decoded, so it is never loaded
+        # all at once: frames are streamed (mp4) or read lazily (HDF5) as needed.
+        video_path = None
+        full_optical_video = None
         if 'optical_video_file' in pdata['global_data'].attrs:
             video_path = pdata['global_data'].attrs['optical_video_file']
-            _logger.info(f'{self.name}: Reading optical video from mp4 file...')
-            full_optical_video = load_mp4_ffmpeg(video_path).transpose((1, 2, 3, 0))
-            _logger.info(f'{self.name}: Finished reading optical video.')
+            _logger.info(f'{self.name}: Reading first optical frame from mp4 file...')
+            first_frame = next(iter_mp4_frames_ffmpeg(video_path))
             scaled_optical_image = get_scaled_optical_image(
                 dpix,
-                full_optical_video[..., 0],
+                first_frame,
                 map_az,
                 map_za,
                 telescope_start_position=tel_start_pos,
             )
             optical_image_shape = scaled_optical_image.shape
+            del first_frame
         elif 'optical_video' in pdata['global_data']:
             full_optical_video = pdata['global_data/optical_video']
 
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=BIN_TOD_INTO_VIDEO_STEPS,
+                label=(f'{self.name}: Initializing datasets...'),
+            )
+            context.check_cancelled()
         n_blocks, blocks = self._initialize_map_arrays(
             pdata,
             n_maps,
@@ -2151,6 +2195,15 @@ class BinTODIntoVideo(DataRoutine):
         chanmask = pdata.chanmask[:]
 
         # Compute NETD values
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=BIN_TOD_INTO_VIDEO_STEPS,
+                label=(f'{self.name}: Computing NETD values...'),
+            )
+            context.check_cancelled()
         _logger.info(f'{self.name}: Computing netd...')
         hp_filter_freq = self.params['hp_filter_freq']
         lp_filter_freq = self.params['lp_filter_freq']
@@ -2159,6 +2212,8 @@ class BinTODIntoVideo(DataRoutine):
             this_data = data[i_chan]
             fs = pdata.get_fs(i_chan)
             for i_tone_relative in range(pdata.get_n_tones(i_chan)):
+                if context is not None:
+                    context.check_cancelled()
                 if (
                     pdata.get_chanmask(i_chan)[i_tone_relative]
                     == ChanmaskValue.ON_RESONANCE
@@ -2177,6 +2232,15 @@ class BinTODIntoVideo(DataRoutine):
         _logger.info(f'{self.name}: Done computing netd')
 
         # Get rid of tones with bad weights
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=BIN_TOD_INTO_VIDEO_STEPS,
+                label=(f'{self.name}: Determining tones to map...'),
+            )
+            context.check_cancelled()
         med_netd_cut_threshold = self.params['med_netd_cut_threshold']
         good_idx = np.argwhere(chanmask == 1).flatten()
         good_netd = netd[good_idx]
@@ -2207,8 +2271,19 @@ class BinTODIntoVideo(DataRoutine):
             tones_to_map = np.argwhere(chanmask == ChanmaskValue.ON_RESONANCE).flatten()
 
         # Create map
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=BIN_TOD_INTO_VIDEO_STEPS,
+                label=(f'{self.name}: Binning data into map pixels...'),
+            )
+            context.check_cancelled()
         _logger.info(f'{self.name}: Creating map...')
         for n_loop, i_tone_absolute in enumerate(tones_to_map):
+            if context is not None:
+                context.check_cancelled()
             if n_loop == np.size(tones_to_map) // 2:
                 _logger.info(f'{self.name}: Halfway done creating map...')
             if beam_map_mode:
@@ -2285,22 +2360,44 @@ class BinTODIntoVideo(DataRoutine):
             )
 
         # Set the median value to 0 for each channel's sum map
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=BIN_TOD_INTO_VIDEO_STEPS,
+                label=(f'{self.name}: Normalizing data across frames...'),
+            )
+            context.check_cancelled()
         # TODO: Inverse variance weighted median
         for i_block in range(n_blocks):
             for i_chan in range(pdata.n_chan):
                 for i_map in range(n_maps):
+                    if context is not None:
+                        context.check_cancelled()
                     nonzero = np.where(hits_map[i_block, i_chan, i_map] > 0)
                     median = np.median(sum_map[i_block, i_chan, i_map][nonzero])
                     sum_map[i_block, i_chan, i_map][nonzero] -= median
 
         # Create kernel and convolve with map to get more accurate values for pixels
         # with few hits
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=BIN_TOD_INTO_VIDEO_STEPS,
+                label=(f'{self.name}: Applying blur kernel...'),
+            )
+            context.check_cancelled()
         r0 = self.params['r0']
         if r0 > 0:
             kernel = compute_map_kernel(r0=r0, dpix=dpix, sigma=self.params['sigma'])
             for i_block in range(n_blocks):
                 for i_chan in range(pdata.n_chan):
                     for map_idx in range(n_maps):
+                        if context is not None:
+                            context.check_cancelled()
                         sum_map[i_block, i_chan, map_idx] = signal.convolve2d(
                             sum_map[i_block, i_chan, map_idx], kernel, mode='same'
                         )
@@ -2309,9 +2406,20 @@ class BinTODIntoVideo(DataRoutine):
                         )
 
         # Set pixels beyond bounds of the tiles to 0
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=BIN_TOD_INTO_VIDEO_STEPS,
+                label=(f'{self.name}: Zeroing out missed pixels...'),
+            )
+            context.check_cancelled()
         bad_pixel_mask = pdata['video/bad_pixel_mask']
         for i_block, block_end in enumerate(blocks[1:]):
             for i_chan in range(pdata.n_chan):
+                if context is not None:
+                    context.check_cancelled()
                 # Find map pixels outside of the convex hull of the tile's detector
                 # positions
                 block = np.arange(blocks[i_block], block_end)
@@ -2343,6 +2451,15 @@ class BinTODIntoVideo(DataRoutine):
                 # hits_map[:, i_chan, :, outside_mask] = 0
                 sum_map[i_block, i_chan, :, outside_mask] = 0
 
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=BIN_TOD_INTO_VIDEO_STEPS,
+                label=(f'{self.name}: Creating averaged maps...'),
+            )
+            context.check_cancelled()
         pdata.set_chanmask(chanmask)
         pdata['video/hits_map'][:] = hits_map
         pdata['video/sum_map'][:] = sum_map
@@ -2366,30 +2483,64 @@ class BinTODIntoVideo(DataRoutine):
         _logger.info(f'{self.name}: Done creating maps.')
 
         # Optical Video processing
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=BIN_TOD_INTO_VIDEO_STEPS,
+                label=(f'{self.name}: Synchronizing mm and optical videos...'),
+            )
+            context.check_cancelled()
         timestamp = pdata.get_timestamp(least_samples_chan)[:]
         if pdata.has('/global_data/optical_video_timestamp', exact_match=True):
             _logger.info(f'{self.name}: Synchronizing mm and optical videos...')
             optical_timestamp = pdata['global_data/optical_video_timestamp'][:]
-            full_scaled_video = get_scaled_optical_image(
-                dpix,
-                full_optical_video,
-                map_az,
-                map_za,
-                telescope_start_position=tel_start_pos,
-            )
+            # Find which optical frame each block needs before touching the video,
+            # so only those frames are ever decoded and scaled, one at a time.
             video_timestamp = np.zeros(n_blocks)
+            blocks_for_frame: dict[int, list[int]] = {}
             for i_block, block_end in enumerate(blocks[1:]):
                 block_slice = slice(blocks[i_block], block_end)
                 timestamp_block = timestamp[block_slice]
                 this_timestamp = np.mean(timestamp_block)
                 video_timestamp[i_block] = this_timestamp
-                closest_optical_frame = argclosest(optical_timestamp, this_timestamp)
-                optical_video[i_block] = full_scaled_video[..., closest_optical_frame]
+                closest_optical_frame = int(
+                    argclosest(optical_timestamp, this_timestamp)
+                )
+                blocks_for_frame.setdefault(closest_optical_frame, []).append(i_block)
+
+            if video_path is not None:
+                frames = enumerate(iter_mp4_frames_ffmpeg(video_path))
+            else:
+                frames = (
+                    (i_frame, full_optical_video[..., i_frame])
+                    for i_frame in sorted(blocks_for_frame)
+                )
+            last_needed_frame = max(blocks_for_frame, default=-1)
+            for i_frame, frame in frames:
+                if i_frame > last_needed_frame:
+                    break
+                if i_frame not in blocks_for_frame:
+                    continue
+                if context is not None:
+                    context.check_cancelled()
+                # Any missing-position warning was already logged for the first
+                # frame above; don't repeat it for every frame.
+                scaled_frame = get_scaled_optical_image(
+                    dpix,
+                    frame,
+                    map_az,
+                    map_za,
+                    telescope_start_position=tel_start_pos,
+                    warn_missing_position=False,
+                )
+                for i_block in blocks_for_frame[i_frame]:
+                    optical_video[i_block] = scaled_frame
         else:
             _logger.info(f'{self.name}: Repeating optical image for each frame...')
-            optical_video[:] = np.repeat(
-                scaled_optical_image[np.newaxis], n_blocks, axis=0
-            )
+            for i_block in range(n_blocks):
+                optical_video[i_block] = scaled_optical_image
 
         # optical_video[:] = np.clip(optical_video[:], 0, 127)
         # optical_video[:] = optical_video[:] * 2
@@ -2401,7 +2552,7 @@ class BinTODIntoVideo(DataRoutine):
         inputs: Sequence[str] = [],
         context: TaskContext | None = None,
     ):
-        self._compute_new_maps(pdata)
+        self._compute_new_maps(pdata, context=context)
 
         modified = {'input': self.produces}
         created = {'input': self.produces}
@@ -2409,6 +2560,9 @@ class BinTODIntoVideo(DataRoutine):
             modified=modified,
             created=created,
         )
+
+
+ANIMATE_VIDEO_BASE_N_STEPS = 4
 
 
 @register_routine
@@ -2504,12 +2658,26 @@ class AnimateVideo(DataRoutine):
         inputs: Sequence[str] = [],
         context: TaskContext | None = None,
     ):
-        res = self._animate(pdata)
+        res = self._animate(pdata, context=context)
         return RoutineResult(value=res)
 
-    def _animate(self, pdata: ProcessedData) -> tuple[Figure, FuncAnimation] | None:  # noqa: PLR0915
+    def _animate(  # noqa: PLR0915
+        self, pdata: ProcessedData, context: TaskContext | None = None
+    ) -> tuple[Figure, FuncAnimation] | None:
         """Animate the video."""
+        n_frames = pdata['video/total_map'].shape[0]
+        n_steps = ANIMATE_VIDEO_BASE_N_STEPS + n_frames
+        step = 0
+
         # Load the parameters
+        if context is not None:
+            context.progress(
+                step,
+                minimum=0,
+                maximum=n_steps,
+                label=(f'{self.name}: Loading parameters and data...'),
+            )
+            context.check_cancelled()
         block_size_s = pdata['video'].attrs['block_size_s']
         interval_ms = 1000 * block_size_s
         repeat_delay_ms = self.params['repeat_delay_ms']
@@ -2565,6 +2733,15 @@ class AnimateVideo(DataRoutine):
                 )
 
         # Set values for non-covered pixels to NaN
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=n_steps,
+                label=(f'{self.name}: Setting bad pixel values to NaN...'),
+            )
+            context.check_cancelled()
         bad_pixel_mask = pdata['video/bad_pixel_mask'][:]
         bad_pixel_mask = np.all(bad_pixel_mask, axis=1)
         map_val[np.broadcast_to(bad_pixel_mask[:, np.newaxis], map_val.shape)] = np.nan
@@ -2588,6 +2765,22 @@ class AnimateVideo(DataRoutine):
         t0 = time.asctime(time.localtime(pdata.get_timestamp(0)[0] - 7500))
         vis = pdata.optical_visibility[()]
 
+        # Create degraded optical video
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=n_steps,
+                label=(f'{self.name}: Creating degraded optical video...'),
+            )
+            context.check_cancelled()
+        _logger.info(f'{self.name}: Applying Gaussian blur to optical video...')
+        sigma = SKIPR_PSF_SIGMA / OPTCAM_DPIX
+        blurred_optical_video = apply_gaussian_blur(
+            optical_video,
+            (0, sigma, sigma, 0),
+        )
         # Animation
 
         # smoothed_map = np.transpose(total_map, (0, 2, 1))
@@ -2597,6 +2790,15 @@ class AnimateVideo(DataRoutine):
         # vmax = 500
         # vmin = -500
 
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=n_steps,
+                label=(f'{self.name}: Creating figure...'),
+            )
+            context.check_cancelled()
         _logger.info(f'{self.name}: Initializing figure...')
         fig, axes = plt.subplot_mosaic(
             [
@@ -2642,6 +2844,8 @@ class AnimateVideo(DataRoutine):
         ax_degraded = axes['degraded']
 
         # Vertical polarization
+        if context is not None:
+            context.check_cancelled()
         _logger.info(f'{self.name}: Plotting V-Pol signal...')
         cmap_vpol = mpl.colormaps.get_cmap('Blues_r')
         cmap_vpol.set_bad(color='ivory')
@@ -2659,6 +2863,8 @@ class AnimateVideo(DataRoutine):
         add_colorbar(fig, ax_vpol, im_vpol, f'V-Pol Signal ({units})')
 
         # Horizontal polarization
+        if context is not None:
+            context.check_cancelled()
         _logger.info(f'{self.name}: Plotting H-Pol signal...')
         cmap_hpol = mpl.colormaps.get_cmap('Reds_r')
         cmap_hpol.set_bad(color='ivory')
@@ -2676,6 +2882,8 @@ class AnimateVideo(DataRoutine):
         add_colorbar(fig, ax_hpol, im_hpol, f'H-Pol Signal ({units})')
 
         # Total signal
+        if context is not None:
+            context.check_cancelled()
         _logger.info(f'{self.name}: Plotting total signal...')
         cmap_total = mpl.colormaps.get_cmap('Greys_r')
         cmap_total.set_bad(color='ivory')
@@ -2696,6 +2904,8 @@ class AnimateVideo(DataRoutine):
         solid_white_cmap = ListedColormap(['white'])
 
         # Optical Video
+        if context is not None:
+            context.check_cancelled()
         _logger.info(f'{self.name}: Plotting optical signal...')
         im_opt = ax_optical.imshow(
             optical_video[0],
@@ -2726,12 +2936,8 @@ class AnimateVideo(DataRoutine):
         ax_optical.yaxis.set_tick_params(labelleft=True)
 
         # Degraded Optical Video
-        _logger.info(f'{self.name}: Applying Gaussian blur to optical video...')
-        sigma = SKIPR_PSF_SIGMA / OPTCAM_DPIX
-        blurred_optical_video = apply_gaussian_blur(
-            optical_video,
-            (0, sigma, sigma, 0),
-        )
+        if context is not None:
+            context.check_cancelled()
         _logger.info(f'{self.name}: Plotting degraded optical signal...')
         im_degraded = ax_degraded.imshow(
             blurred_optical_video[0], animated=True, extent=extent, aspect='equal'
@@ -2763,7 +2969,25 @@ class AnimateVideo(DataRoutine):
         ax_total.set_xlabel('Azimuth (degrees)')
         ax_degraded.set_xlabel('Azimuth (degrees)')
 
+        if context is not None:
+            step += 1
+            context.progress(
+                step,
+                minimum=0,
+                maximum=n_steps,
+                label=(f'{self.name}: Creating animation...'),
+            )
+            context.check_cancelled()
+
         def animation_func(i: int):
+            if context is not None:
+                context.progress(
+                    step + i,
+                    minimum=0,
+                    maximum=n_steps,
+                    label=(f'{self.name}: Animating frame {i + 1} / {n_frames}...'),
+                )
+                context.check_cancelled()
             im_vpol.set_array(map_val[i, 0])
             im_hpol.set_array(map_val[i, 1])
             im_total.set_array(total_map[i])
