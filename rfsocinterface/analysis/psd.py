@@ -34,7 +34,7 @@ _logger = logging.getLogger(__name__)
 XLIM = (0.1, 250)
 YLIM = (-110, -60)
 # Font size of the titles of the plots for individual tones
-TITLE_FONTSIZE = 16
+TITLE_FONTSIZE = 14
 
 
 class PsdBasis(StrEnum, metaclass=MetaEnum):
@@ -803,13 +803,13 @@ class PlotPSD(DataRoutine):
                                 i_tone_absolute
                             )
                             tile_name = pdata.get_tile_name(i_chan)
-                            tone_title = ' - '.join(
-                                filter(
-                                    None,
-                                    (title, f'{tile_name} - Tone {i_tone_relative}'),
-                                )
+                            # The name of the tile is too long to share a line
+                            tone_label = (
+                                f'Tone {i_tone_relative} (f0 = {f0 / 1e6:.3f} MHz)'
                             )
-                            tone_title += f' (f0 = {f0 / 1e6:.3f} MHz)'
+                            tone_title = '\n'.join(
+                                filter(None, (title, tile_name, tone_label))
+                            )
                             if fig is None:
                                 ax = None
                             else:
