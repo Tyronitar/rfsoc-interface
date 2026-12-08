@@ -67,6 +67,23 @@ def test_chunks_join_seamlessly():
         np.testing.assert_allclose(y, expected, atol=1e-3)
 
 
+@pytest.mark.parametrize('q', [4, 16])
+def test_compressed_multidimensional_data(q):
+    """IQ data stored in short compressed chunks matches filtering it all at once."""
+    x = np.random.default_rng(2).normal(size=(2, 70, 15000))
+    n_out = int(np.ceil(x.shape[-1] / q))
+    with h5py.File('iq.h5', 'w', driver='core', backing_store=False) as f:
+        chunks = (2, 70, 260)
+        dset = f.create_dataset('in', data=x, chunks=chunks, compression='lzf')
+        out = f.create_dataset(
+            'out', shape=(2, 70, n_out), dtype='f8', chunks=chunks, compression='lzf'
+        )
+        decimate_in_chunks(dset, out, q)
+        y = out[:]
+    expected = sosfiltfilt(_decimation_filter(q)[0], x, axis=-1)[..., ::q]
+    np.testing.assert_allclose(y, expected, atol=1e-3)
+
+
 def test_unit_gain_in_the_passband_and_rejects_aliases():
     """Slow signals keep their amplitude and those above the new Nyquist are removed."""
     t = np.arange(2**15) / FS

@@ -117,6 +117,11 @@ EDITED_RESONANCE_COLOR = 'limegreen'
 
 MAX_ATTENUATION = 31.75
 
+# Length of the blocks filtered by decimate_in_chunks, as a multiple of their overlap
+DECIMATION_BLOCK_OVERLAPS = 8
+# Number of rows (e.g. tones) that decimate_in_chunks filters at once
+DECIMATION_ROWS = 64
+
 
 class ChanmaskValue(IntEnum):
     """Values for different chanmask descriptors."""
@@ -875,6 +880,10 @@ def decimate_in_chunks(dset: h5py.Dataset, out_dset, q: int, axis=-1, chunk_shap
     filter's delay varies with frequency and is generally not a whole number of output
     samples, so it cannot be removed afterwards, and the leftover error would appear
     as a pointing offset proportional to the scan speed.
+
+    The data is filtered in blocks, each extended on both sides by the length that the
+    filter takes to settle. That length grows with ``q`` and can be several times longer
+    than a chunk, so a block spans enough chunks to keep the repeated filtering small.
     """
     n = dset.shape[axis]
 
@@ -891,13 +900,21 @@ def decimate_in_chunks(dset: h5py.Dataset, out_dset, q: int, axis=-1, chunk_shap
     sos, overlap = _decimation_filter(q)
     n_out = out_dset.shape[axis]
 
+    # Use a whole number of output chunks per block where possible, so that compressed
+    # chunks are only written once
+    out_chunks = getattr(out_dset, 'chunks', None)
+    block_unit = chunk_size if out_chunks is None else out_chunks[axis] * q
+    block_size = block_unit * int(
+        np.ceil(DECIMATION_BLOCK_OVERLAPS * overlap / block_unit)
+    )
+
     # Samples [buffer_start, buffer_stop) are held in memory. Whole chunks are read
-    # so that the overlap with the neighboring chunks doesn't decompress them twice.
+    # so that the overlap with the neighboring blocks doesn't decompress them twice.
     buffer = None
     buffer_start = 0
     buffer_stop = 0
-    for start in range(0, n, chunk_size):
-        stop = min(start + chunk_size, n)
+    for start in range(0, n, block_size):
+        stop = min(start + block_size, n)
         window_start = max(0, start - overlap)
         window_stop = min(n, stop + overlap)
 
@@ -910,34 +927,33 @@ def decimate_in_chunks(dset: h5py.Dataset, out_dset, q: int, axis=-1, chunk_shap
         buffer = axis_slice(buffer, start=window_start - buffer_start, axis=axis)
         buffer_start = window_start
 
-        # Output samples whose input sample (a multiple of q) is in this chunk
+        # Output samples whose input sample (a multiple of q) is in this block
         k_start = int(np.ceil(start / q))
         k_stop = min(int(np.ceil(stop / q)), n_out)
         if k_stop <= k_start:
             continue
 
+        first = k_start * q - window_start
+        last = first + (k_stop - k_start - 1) * q
         window = axis_slice(buffer, stop=window_stop - window_start, axis=axis)
-        n_window = window.shape[axis]
+        # Only matters at the ends of the data; the rest is inside the overlap
+        padlen = min(3 * (2 * sos.shape[0] + 1), window.shape[axis] - 1)
+
+        # Filter a few rows at a time, because sosfiltfilt makes several copies
+        rows = np.moveaxis(window, axis, -1)
+        row_shape = rows.shape[:-1]
+        rows = rows.reshape(-1, rows.shape[-1])
+        dec = np.empty((rows.shape[0], k_stop - k_start), dtype=out_dset.dtype)
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', r'^Invalid value encountered in')
-            filtered = sosfiltfilt(
-                sos,
-                window,
-                axis=axis,
-                # Only matters at the ends of the data; the rest is inside the overlap
-                padlen=min(3 * (2 * sos.shape[0] + 1), n_window - 1),
-            )
+            for i in range(0, rows.shape[0], DECIMATION_ROWS):
+                filtered = sosfiltfilt(
+                    sos, rows[i : i + DECIMATION_ROWS], axis=-1, padlen=padlen
+                )
+                dec[i : i + DECIMATION_ROWS] = filtered[:, first : last + 1 : q]
 
-        first = k_start * q - window_start
-        dec = axis_slice(
-            filtered,
-            start=first,
-            stop=first + (k_stop - k_start - 1) * q + 1,
-            step=q,
-            axis=axis,
-        )
         out_sl = get_axis_slice(out_dset, start=k_start, stop=k_stop, axis=axis)
-        out_dset[out_sl] = dec
+        out_dset[out_sl] = np.moveaxis(dec.reshape(*row_shape, -1), -1, axis)
 
 
 def iterate_chunks(

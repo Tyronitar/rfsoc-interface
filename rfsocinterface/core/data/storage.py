@@ -1690,17 +1690,15 @@ class ConsolidatedData(DataStorage):
             chunk_shape_read_adc = compute_chunk_shape(
                 (1024,), 8, max_chunk_size=n_samples
             )
-            for chunk_start, chunk_end, chunk in iterate_chunks(
+            # I and Q share chunks, so write them together to compress each chunk once
+            for chunk_start, chunk_end, chunk_i in iterate_chunks(
                 raw_data.adc_i, chunk_size=chunk_shape_read_adc[-1]
             ):
+                chunk_q = raw_data.adc_q[:, chunk_start:chunk_end]
                 sample_indices = pkt_idx[chunk_start:chunk_end] - pkt_idx[0]
-                temp_data_IQ[0, :, sample_indices] = chunk[valid_tone_index]
-
-            for chunk_start, chunk_end, chunk in iterate_chunks(
-                raw_data.adc_q, chunk_size=chunk_shape_read_adc[-1]
-            ):
-                sample_indices = pkt_idx[chunk_start:chunk_end] - pkt_idx[0]
-                temp_data_IQ[1, :, sample_indices] = chunk[valid_tone_index]
+                temp_data_IQ[:, :, sample_indices] = np.stack(
+                    (chunk_i[valid_tone_index], chunk_q[valid_tone_index])
+                )
 
             # Detector Positions
             if azel_exists:
