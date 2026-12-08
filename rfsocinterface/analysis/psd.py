@@ -33,6 +33,8 @@ _logger = logging.getLogger(__name__)
 
 XLIM = (0.1, 250)
 YLIM = (-110, -60)
+# Font size of the titles of the plots for individual tones
+TITLE_FONTSIZE = 16
 
 
 class PsdBasis(StrEnum, metaclass=MetaEnum):
@@ -476,6 +478,8 @@ def plot_psd_df_over_f(
 
     if fig is not None:
         fig.tight_layout()
+        # tight_layout leaves a placeholder that makes savefig draw everything twice
+        fig.set_layout_engine(None)
         return fig
     return None
 
@@ -783,7 +787,9 @@ class PlotPSD(DataRoutine):
                         pdf.savefig(onres_fig)
                         plt.close(onres_fig)
 
-                        # Plot individual tones
+                        # Plot individual tones. Making a figure and its layout is
+                        # slow, so reuse the same one and only replace the data.
+                        fig = None
                         for i, i_tone_absolute in tqdm.tqdm(enumerate(tones)):
                             f0 = detector_f[i_tone_absolute]
                             if offres_median is not None:
@@ -797,23 +803,32 @@ class PlotPSD(DataRoutine):
                                 i_tone_absolute
                             )
                             tile_name = pdata.get_tile_name(i_chan)
-                            fig = plot_psd_df_over_f(
+                            tone_title = ' - '.join(
+                                filter(
+                                    None,
+                                    (title, f'{tile_name} - Tone {i_tone_relative}'),
+                                )
+                            )
+                            tone_title += f' (f0 = {f0 / 1e6:.3f} MHz)'
+                            if fig is None:
+                                ax = None
+                            else:
+                                ax = fig.axes[0]
+                                for line in list(ax.lines):
+                                    line.remove()
+                                ax.relim()
+                                ax.set_title(tone_title, fontsize=TITLE_FONTSIZE)
+                            new_fig = plot_psd_df_over_f(
                                 freq,
                                 psd[:, i],
-                                f0=detector_f[i_tone_absolute],
+                                ax=ax,
                                 offres_median=this_offres_median,
-                                title=' - '.join(
-                                    filter(
-                                        None,
-                                        (
-                                            title,
-                                            f'{tile_name} - Tone {i_tone_relative}',
-                                        ),
-                                    )
-                                ),
+                                title=tone_title,
+                                title_fontsize=TITLE_FONTSIZE,
                                 add_legend=True,
                                 show_flat_spectrum_level=True,
                             )
+                            if fig is None:
+                                fig = new_fig
                             pdf.savefig(fig)
-                            plt.close(fig)
         return RoutineResult()
