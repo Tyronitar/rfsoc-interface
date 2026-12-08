@@ -414,13 +414,9 @@ def interpolate_missing_data(
         fit_i = poly.polyfit(times - times[0], i_data.T, 4)
         fit_q = poly.polyfit(times - times[0], q_data.T, 4)
 
-        # Interpolate data between sample i-1 and i
-        dtime = (timestamp[index] - timestamp[prev_index]) / this_missed_packets
-        missing_packet_start_t = timestamp[prev_index] + dtime
-        current_t = timestamp[index]
-        missed_packet_t = np.linspace(
-            missing_packet_start_t, current_t, this_missed_packets, endpoint=False
-        )
+        # Interpolate data between sample i-1 and i. The timestamp is equally spaced and
+        # already includes the missed packets.
+        missed_packet_t = timestamp[prev_index + 1 : index]
         new_data_I = poly.polyval(missed_packet_t - times[0], fit_i)
         new_data_Q = poly.polyval(missed_packet_t - times[0], fit_q)
         new_data = np.stack((new_data_I, new_data_Q))
