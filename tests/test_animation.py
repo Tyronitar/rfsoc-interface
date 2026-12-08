@@ -1,4 +1,4 @@
-"""Tests for creating and saving animations."""
+"""Tests for cropping the optical image and saving animations."""
 
 import io
 import shutil
@@ -9,7 +9,39 @@ import pytest
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from rfsocinterface.core import utils
-from rfsocinterface.core.data.map import shrink_video
+from rfsocinterface.core.data.map import get_scaled_optical_image, shrink_video
+
+HEIGHT, WIDTH = 60, 80
+
+
+@pytest.mark.parametrize('offset_za', [0, -25, 25])
+@pytest.mark.parametrize('offset_az', [0, -35, 35])
+def test_crop_without_start_position(offset_za: int, offset_az: int):
+    """The crop keeps its size and position when it runs off any edge of the image."""
+    image = np.arange(1, HEIGHT * WIDTH + 1).reshape(HEIGHT, WIDTH, 1)
+    n_za, n_az = 10, 12
+    scale = 2  # Optical pixels per map pixel
+    cropped = get_scaled_optical_image(
+        dpix=scale * 1.0,
+        optical_image=image,
+        map_az=np.arange(n_az),
+        map_za=np.arange(n_za),
+        optcam_pix_size_degrees=1.0,
+        optcam_offset_az_pix=offset_az,
+        optcam_offset_za_pix=offset_za,
+        optcam_height_pixels=HEIGHT,
+        optcam_width_pixels=WIDTH,
+        warn_missing_position=False,
+    )
+
+    expected = np.zeros((scale * n_za, scale * n_az, 1), dtype=image.dtype)
+    first_za = HEIGHT // 2 + offset_za - n_za * scale // 2
+    first_az = WIDTH // 2 + offset_az - n_az * scale // 2
+    for i, j in np.ndindex(expected.shape[:2]):
+        za, az = first_za + i, first_az + j
+        if 0 <= za < HEIGHT and 0 <= az < WIDTH:
+            expected[i, j] = image[za, az]
+    np.testing.assert_array_equal(cropped, expected)
 
 
 def test_shrink_video():

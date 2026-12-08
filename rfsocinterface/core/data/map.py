@@ -273,11 +273,13 @@ def get_scaled_optical_image(
         optcam_offset_za_deg (float, optional): Optical image offset from telescope
             position in zenith angle, in optical image degrees. Defaults to
             `OPTCAM_OFFSET_ZA_DEG`.
-        optcam_offset_az_pix (float, optional): Optical image offset from telescope
-            position in azimuth, in optical image pixels. Defaults to
+        optcam_offset_az_pix (float, optional): Position of the center of the map
+            relative to the center of the optical image in azimuth, in optical image
+            pixels. Only used if `telescope_start_position` is `None`. Defaults to
             `OPTCAM_OFFSET_AZ_PIX`.
-        optcam_offset_za_pix (float, optional): Optical image offset from telescope
-            position in zentih angle, in optical image pixels. Defaults to
+        optcam_offset_za_pix (float, optional): Position of the center of the map
+            relative to the center of the optical image in zenith angle, in optical
+            image pixels. Only used if `telescope_start_position` is `None`. Defaults to
             `OPTCAM_OFFSET_ZA_PIX`.
         optcam_height_pixels (int, optional): The height of the optical image in pixels.
             Defaults to `OPTCAM_HEIGHT_PIXELS`.
@@ -334,11 +336,13 @@ def get_scaled_optical_image(
     padding[0] = za_padding
     padding[1] = az_padding
     im = np.pad(optical_image, padding)
+    # Padding the start of an axis shifts the whole image, so shift both ends of the
+    # range to match
     fixed_az_range = slice(
-        max(0, az_range.start), max(az_range.stop, az_range.stop + az_padding[1])
+        az_range.start + az_padding[0], az_range.stop + az_padding[0]
     )
     fixed_za_range = slice(
-        max(0, za_range.start), max(za_range.stop, za_range.stop + za_padding[1])
+        za_range.start + za_padding[0], za_range.stop + za_padding[0]
     )
     return im[fixed_za_range, fixed_az_range]
 

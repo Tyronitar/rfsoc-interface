@@ -34,6 +34,8 @@ from rfsocinterface.core.data.utils import (
     generate_calibrated_data,
     get_channel_group_name,
     get_detector_positions_no_interp,
+    get_initial_position_from_params,
+    get_parked_position,
     get_step_group_name,
     interpolate_missing_data,
     interpolate_timestamp_streaming,
@@ -46,7 +48,6 @@ from rfsocinterface.core.tasks import TaskContext
 from rfsocinterface.core.utils import (
     DEFAULT_DATA_DIRECTORY,
     PERMISSIONS_ALL_FULL,
-    TELESCOPE_INITIAL_POSITION_VERSION,
     ChanmaskValue,
     H5pyObject,
     PathLike,
@@ -712,17 +713,26 @@ class DataStorage:
         return None
 
     def get_initial_telescope_position(self) -> tuple[float, float] | None:
-        """Return the initial azimuth / zenith angle of the telescope."""
+        """Return the initial azimuth / zenith angle of the telescope.
+
+        Returns `None` if the position was not saved, unless the telescope was parked
+        for the whole observation.
+        """
         pos = self['global_data'].attrs.get('initial_telescope_pos', None)
         if pos is None:
-            params = self.get_telescope_params()
             # Backwards compatible check
-            if params is not None and 'initial_az' in params and 'initial_za' in params:
-                pos = (params['initial_az'], params['initial_za'])
-                # Store the position for easy access later
-                self['global_data'].attrs['initial_telescope_pos'] = pos
+            pos = get_initial_position_from_params(self.get_telescope_params() or {})
+            if pos is not None:
+                if self.file.mode != 'r':
+                    # Store the position for easy access later
+                    self['global_data'].attrs['initial_telescope_pos'] = pos
                 return pos
-            return None
+            try:
+                return get_parked_position(
+                    self.get_telescope_az(0)[:], self.get_telescope_za(0)[:]
+                )
+            except KeyError:
+                return None
         return pos
 
     def get_telescope_az(self, i_chan: int) -> h5py.Dataset:
@@ -1213,11 +1223,12 @@ class ConsolidatedData(DataStorage):
 
         if azel_exists:
             global_data_group.attrs['telescope_params'] = json.dumps(telescope_params)
-            if 'initial_az' in telescope_params and 'initial_za' in telescope_params:
-                initial_tel_pos = (
-                    telescope_params['initial_az'],
-                    telescope_params['initial_za'],
-                )
+            initial_tel_pos = get_initial_position_from_params(telescope_params)
+            if initial_tel_pos is None:
+                # Older files don't have the initial position, but it is still known if
+                # the telescope didn't move (e.g. for videos)
+                initial_tel_pos = get_parked_position(az_tel[:], za_tel[:])
+            if initial_tel_pos is not None:
                 global_data_group.attrs['initial_telescope_pos'] = initial_tel_pos
 
         # Optical image
@@ -1252,14 +1263,6 @@ class ConsolidatedData(DataStorage):
                 global_data_group.create_dataset(
                     'optical_video_timestamp', data=optcam_file['timestamp']
                 )
-                if (
-                    'initial_telescope_pos' not in global_data_group.attrs
-                    and Version(VERSION) <= TELESCOPE_INITIAL_POSITION_VERSION
-                    and azel_exists
-                ):
-                    # NOTE: This is only correct for versions < 1.3.0 if in video mode
-                    initial_tel_pos = (az_tel[0], za_tel[0])
-                    global_data_group.attrs['initial_telescope_pos'] = initial_tel_pos
             elif 'timestamp' in optcam_file:
                 # Only 'timestamp' exists (i.e. video was saved in a seperate file)
                 global_data_group.attrs['optical_video_file'] = optcam_file.attrs[
@@ -1269,14 +1272,6 @@ class ConsolidatedData(DataStorage):
                     'optical_video_timestamp', data=optcam_file['timestamp']
                 )
                 global_data_group.create_dataset('optical_image', data=np.array([]))
-                if (
-                    'initial_telescope_pos' not in global_data_group.attrs
-                    and Version(VERSION) <= TELESCOPE_INITIAL_POSITION_VERSION
-                    and azel_exists
-                ):
-                    # NOTE: This is only correct for versions < 1.3.0 if in video mode
-                    initial_tel_pos = (az_tel[0], za_tel[0])
-                    global_data_group.attrs['initial_telescope_pos'] = initial_tel_pos
             optcam_file.close()
         else:
             global_data_group.create_dataset('optical_image', data=np.array([]))

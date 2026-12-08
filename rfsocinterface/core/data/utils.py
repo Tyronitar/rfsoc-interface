@@ -30,8 +30,13 @@ OPTCAM_DPIX = 0.0025  # Degrees / pixel
 # optical camera aligned to tel position -> tel position + offset
 OPTCAM_OFFSET_ZA_DEG = -1.7138
 OPTCAM_OFFSET_AZ_DEG = -1.1465
-OPTCAM_OFFSET_AZ_PIX = int(OPTCAM_OFFSET_AZ_DEG / OPTCAM_DPIX)
-OPTCAM_OFFSET_ZA_PIX = int(OPTCAM_OFFSET_ZA_DEG / OPTCAM_DPIX)
+# Position of the center of the mm map in the optical image, relative to the center of
+# the image. Only used to place the image if the telescope position is unknown. Unlike
+# the offsets above, these are relative to the map and not the telescope. Measured from
+# maps of both tiles with the telescope parked (20260828 sets 1002 and 1003, and
+# 20260917 set 1007), so they are not accurate for a single tile or for beam maps.
+OPTCAM_OFFSET_AZ_PIX = 318
+OPTCAM_OFFSET_ZA_PIX = -5
 OPTCAM_HEIGHT_PIXELS = 1944
 OPTCAM_WIDTH_PIXELS = 2592
 DEFAULT_MAP_DPIX = 0.03  # Degrees / pixel
@@ -85,6 +90,9 @@ RFSOC_TIME_OFFSET_ZA = -3e-3  # -3 ms, empirically determined
 # the telescope trails the encoder while moving. Measured from the separation of the
 # beams in opposite scan directions, which is independent of the scan speed.
 AZ_BACKLASH_DEG = 0.0125
+
+# The telescope is considered to be parked if its position varies by less than this
+PARKED_TOLERANCE_DEG = 0.005
 
 
 TONES_TABLE_DTYPE = [
@@ -1154,6 +1162,44 @@ def _format_axis_stats(axis: str, stats: dict) -> str:
         f'rms residual {stats["rms_residual"] * 1e3:.2f} ms, '
         f'{stats["n_used"]}/{stats["n_pulses"]} pulses used'
     )
+
+
+def get_initial_position_from_params(params: dict) -> tuple[float, float] | None:
+    """Return the initial azimuth and zenith angle in a set of telescope parameters.
+
+    Files from before 2026-06-16 call the zenith angle `initial_ze`, and not
+    `initial_za`. Returns `None` if the position isn't in the parameters.
+    """
+    az = params.get('initial_az')
+    za = params.get('initial_za', params.get('initial_ze'))
+    if az is None or za is None:
+        return None
+    return az, za
+
+
+def get_parked_position(
+    az: npt.ArrayLike, za: npt.ArrayLike
+) -> tuple[float, float] | None:
+    """Return the position of the telescope if it was parked for the whole observation.
+
+    Arguments:
+        az (npt.ArrayLike): The azimuth of the telescope over time, in degrees. NaNs are
+            ignored.
+        za (npt.ArrayLike): The zenith angle of the telescope over time, in degrees.
+            NaNs are ignored.
+
+    Returns:
+        (tuple[float, float] | None): The azimuth and zenith angle of the telescope, or
+            `None` if it moved or there are no valid positions.
+    """
+    position = []
+    for values in (az, za):
+        finite = np.asarray(values, dtype=float)
+        finite = finite[np.isfinite(finite)]
+        if finite.size == 0 or np.ptp(finite) > PARKED_TOLERANCE_DEG:
+            return None
+        position.append(float(np.median(finite)))
+    return position[0], position[1]
 
 
 def apply_backlash(position: npt.NDArray, backlash: float) -> npt.NDArray:
