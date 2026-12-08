@@ -43,6 +43,8 @@ snakeviz = "^2.2.2"
 pyside6-addons = "^6.8.1"
 pdfjs-viewer-pyside6 = "^1.2.1.1"
 pytest-datafiles = "^3.0.1"
+py-spy = "^0.4.4"
+line-profiler = "^5.1.0"
 
 
 [[tool.poetry.source]]
