@@ -59,6 +59,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 from git import GitError
+from matplotlib.animation import FFMpegWriter
+from matplotlib.artist import Artist
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 from PIL import Image
@@ -1557,6 +1560,79 @@ def load_mp4_ffmpeg(
     raw_video, _ = process.communicate()
     # video = np.frombuffer(raw_video, dtype=np.uint8)
     return np.frombuffer(raw_video, np.uint8).reshape([-1, *shape, 3])
+
+
+class _CanvasFFMpegWriter(FFMpegWriter):
+    """Movie writer that sends the canvas to ffmpeg as is, without redrawing it."""
+
+    @typing.override
+    def grab_frame(self, **savefig_kwargs):
+        self._proc.stdin.write(self.fig.canvas.buffer_rgba())
+
+
+def save_image_animation(
+    fig: Figure,
+    update: Callable[[int], Any],
+    n_frames: int,
+    images: Sequence[AxesImage],
+    savefile: str | Path,
+    fps: float,
+    dpi: float,
+):
+    """Save an animation in which only the contents of images change between frames.
+
+    `Animation.save` redraws the entire figure for every frame. This draws everything
+    other than the images once, and then only draws the images on top of it for each
+    frame, which is much faster.
+
+    Within their axes, the images must be below everything else, and only the spines may
+    overlap them. Anything else drawn on top of an image will be hidden by it.
+
+    Arguments:
+        fig (Figure): The figure to animate.
+        update (Callable[[int], Any]): Function that takes the index of a frame and
+            updates the data in `images` for that frame.
+        n_frames (int): The number of frames in the animation.
+        images (Sequence[AxesImage]): Every image that is modified by `update`.
+        savefile (str | Path): The path to save the animation to.
+        fps (float): The frame rate of the animation.
+        dpi (float): The resolution of the animation in dots per inch.
+    """
+    # Draw in the same order as matplotlib: one axes at a time, images then spines
+    artists: list[Artist] = []
+    for ax in fig.axes:
+        ax_images = [im for im in images if im.axes is ax]
+        if ax_images:
+            artists.extend(sorted(ax_images, key=lambda im: im.zorder))
+            artists.extend(ax.spines.values())
+    was_animated = [artist.get_animated() for artist in artists]
+
+    # Draw on a separate canvas so this works for any backend and leaves any window
+    # displaying the figure alone
+    original_canvas = fig.canvas
+    original_dpi = fig.dpi
+    canvas = FigureCanvasAgg(fig)
+    writer = _CanvasFFMpegWriter(fps=fps)
+    try:
+        fig.set_dpi(dpi)
+        with writer.saving(fig, str(savefile), dpi):
+            # Animated artists are left out when drawing the canvas
+            for artist in artists:
+                artist.set_animated(True)
+            canvas.draw()
+            background = canvas.copy_from_bbox(fig.bbox)
+            renderer = canvas.get_renderer()
+            for i_frame in range(n_frames):
+                update(i_frame)
+                canvas.restore_region(background)
+                for artist in artists:
+                    artist.draw(renderer)
+                writer.grab_frame()
+    finally:
+        for artist, animated in zip(artists, was_animated, strict=True):
+            artist.set_animated(animated)
+        fig.set_dpi(original_dpi)
+        fig.set_canvas(original_canvas)
 
 
 def iter_mp4_frames_ffmpeg(
