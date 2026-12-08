@@ -1,5 +1,6 @@
 """Tests for the sequence of moves made by the telescope's dither pattern."""
 
+import json
 from unittest.mock import Mock
 
 import h5py
@@ -117,3 +118,24 @@ def test_positions_are_saved(tmp_path):
         np.testing.assert_array_equal(
             f['map_signal_mask'][:], [signal for _, _, signal in moves]
         )
+
+
+def test_stared_image_saves_position(tmp_path):
+    """Recording without moving saves the initial position and the signal mask."""
+    controller = TelescopeMotorController.__new__(TelescopeMotorController)
+    controller._run = True  # noqa: SLF001
+    controller.send = Mock()
+    controller.get_ser_az_pos = Mock(return_value=(INITIAL_AZ, 0.0))
+    controller.get_ser_za_pos = Mock(return_value=(INITIAL_ZA, 0.0, 1.0))
+    file = tmp_path / 'azel.h5'
+    controller._stared_image(str(file), duration=0.1)  # noqa: SLF001
+
+    assert not any(call.args[0] == 'err' for call in controller.send.call_args_list)
+    controller.send.assert_called_with('stared_image_complete', 0)
+    with h5py.File(file) as f:
+        params = json.loads(f.attrs['params'])
+        assert (params['initial_az'], params['initial_za']) == (INITIAL_AZ, INITIAL_ZA)
+        assert params['completed']
+        assert f['map_signal_mask'].dtype == bool
+        assert f['map_signal_mask'].shape == f['az_tel'].shape
+        assert np.all(f['map_signal_mask'])
