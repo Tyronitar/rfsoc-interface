@@ -1855,7 +1855,7 @@ class ConsolidatedData(DataStorage):
                 ]
             )
             interpolated_samples.resize(downsampled_interpolated_samples.shape)
-            interpolated_samples = downsampled_interpolated_samples[:]
+            interpolated_samples[:] = downsampled_interpolated_samples
 
             # Delete temporary datasets
             temp_data.close()
