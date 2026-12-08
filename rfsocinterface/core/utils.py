@@ -65,7 +65,7 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 from PIL import Image
 from scipy import ndimage
-from scipy.signal import cheby1, resample_poly, sosfilt, sosfiltfilt
+from scipy.signal import cheby1, resample_poly, sosfilt, sosfilt_zi, sosfiltfilt
 from scipy.spatial import KDTree
 
 DEFAULT_DATA_DIRECTORY = '/data'
@@ -121,6 +121,9 @@ MAX_ATTENUATION = 31.75
 DECIMATION_BLOCK_OVERLAPS = 8
 # Number of rows (e.g. tones) that decimate_in_chunks filters at once
 DECIMATION_ROWS = 64
+
+# Approximate amount of time-ordered data to hold in memory at once
+TIME_BLOCK_MB = 64
 
 
 class ChanmaskValue(IntEnum):
@@ -967,6 +970,79 @@ def iterate_chunks(
     for chunk_start in range(0, n, chunk_size):
         chunk_end = min(chunk_start + chunk_size, n)
         yield chunk_start, chunk_end, axis_slice(x, chunk_start, chunk_end, axis=axis)
+
+
+def get_time_block_size(
+    x: npt.NDArray | h5py.Dataset, target_mb: float = TIME_BLOCK_MB
+) -> int:
+    """Return how many samples of time-ordered data to process at once.
+
+    Time is the last axis. The result is a whole number of chunks, so that iterating
+    over blocks only reads and writes each chunk once.
+    """
+    chunks = getattr(x, 'chunks', None)
+    chunk_size = 1 if chunks is None else chunks[-1]
+    bytes_per_chunk = int(np.prod(x.shape[:-1])) * x.dtype.itemsize * chunk_size
+    n_chunks = int(target_mb * 1024 * 1024) // max(bytes_per_chunk, 1)
+    return chunk_size * max(n_chunks, 1)
+
+
+def iterate_time_blocks(
+    x: npt.NDArray | h5py.Dataset,
+) -> Iterator[tuple[slice, npt.NDArray]]:
+    """Iterate over blocks of time-ordered data and their slices of the time axis."""
+    for start, stop, block in iterate_chunks(x, chunk_size=get_time_block_size(x)):
+        yield slice(start, stop), block
+
+
+def sosfiltfilt_in_chunks(
+    sos: npt.NDArray,
+    dset: npt.NDArray | h5py.Dataset,
+    out_dset: npt.NDArray | h5py.Dataset | None = None,
+):
+    """Apply :func:`scipy.signal.sosfiltfilt` along time without loading all the data.
+
+    The state of the filter is carried from one block to the next, so the result is the
+    same as filtering all of the data at once.
+
+    Arguments:
+        sos (npt.NDArray): The second-order sections of the filter.
+        dset (npt.NDArray | h5py.Dataset): The data to filter. Time is the last axis.
+        out_dset (npt.NDArray | h5py.Dataset, optional): Where to write the result.
+            Defaults to None, which overwrites `dset`.
+    """
+    if out_dset is None:
+        out_dset = dset
+    n = dset.shape[-1]
+
+    # The same padding as sosfiltfilt: an odd extension at both ends
+    n_taps = 2 * sos.shape[0] + 1
+    n_taps -= min((sos[:, 2] == 0).sum(), (sos[:, 5] == 0).sum())
+    padlen = int(3 * n_taps)
+    if n <= padlen:
+        raise ValueError(f'The data must have more than {padlen} samples to filter it.')
+    head = dset[..., : padlen + 1]
+    tail = dset[..., n - padlen - 1 :]
+    head = 2 * head[..., :1] - head[..., :0:-1]
+    tail = 2 * tail[..., -1:] - tail[..., -2::-1]
+
+    zi = sosfilt_zi(sos)
+    zi = zi.reshape(zi.shape[0], *([1] * (len(dset.shape) - 1)), 2)
+    block_size = get_time_block_size(out_dset)
+
+    # Forward
+    _, state = sosfilt(sos, head, zi=zi * head[..., :1])
+    for start in range(0, n, block_size):
+        block = slice(start, min(start + block_size, n))
+        out_dset[..., block], state = sosfilt(sos, dset[..., block], zi=state)
+    tail, _ = sosfilt(sos, tail, zi=state)
+
+    # Backward
+    _, state = sosfilt(sos, tail[..., ::-1], zi=zi * tail[..., -1:])
+    for start in reversed(range(0, n, block_size)):
+        block = slice(start, min(start + block_size, n))
+        filtered, state = sosfilt(sos, out_dset[..., block][..., ::-1], zi=state)
+        out_dset[..., block] = filtered[..., ::-1]
 
 
 def linregress_in_chunks(

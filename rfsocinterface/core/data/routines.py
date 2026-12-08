@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import tempfile
 import time
 import typing
 import warnings
@@ -18,16 +19,19 @@ from typing import (
     Literal,
 )
 
+import h5py
 import numpy as np
 import numpy.typing as npt
 from scipy import signal
 
 from rfsocinterface.core.data.storage import ProcessedData, decode_tone_indices
 from rfsocinterface.core.data.utils import (
+    compute_mean,
     generate_calibrated_data,
     get_channel_index_from_dset_name,
     get_step_group_name,
     rotate_basis,
+    subtract_mean,
 )
 from rfsocinterface.core.tasks import TaskContext
 from rfsocinterface.core.utils import (
@@ -38,6 +42,8 @@ from rfsocinterface.core.utils import (
     elide_text,
     get_git_hash,
     get_gui_args,
+    iterate_time_blocks,
+    sosfiltfilt_in_chunks,
 )
 
 __all__ = (
@@ -625,8 +631,7 @@ class CutoffFilter(DataRoutine):
                     output='sos',
                     analog=False,
                 )
-                dset = pdata[dset_name]
-                dset[:] = signal.sosfiltfilt(filt_sos, dset)
+                sosfiltfilt_in_chunks(filt_sos, pdata[dset_name])
 
         return RoutineResult(modified={'input': inputs})
 
@@ -678,8 +683,9 @@ class HighPassFilter(CutoffFilter):
 #
 
 
-def _compute_templates(
-    data: npt.NDArray,
+def _compute_template_weights(
+    covariance: npt.NDArray,
+    n_samples: int,
     max_modes: int = 30,
     low_sigma: float = 1.5,
     low_sigma_tone_threshold: float = 25,
@@ -687,10 +693,12 @@ def _compute_templates(
     med_sigma_tone_threshold: float = 50,
     high_sigma: float = 3,
 ) -> npt.NDArray:
-    """Compute templates for correlated noise removal.
+    """Compute the weights of each tone in the templates for correlated noise removal.
 
     Args:
-        data (npt.NDArray): Input data (2 x N_tone x N_samples).
+        covariance (npt.NDArray): Products of the mean-subtracted tones, summed over
+            the samples (2 x N_tone x N_tone).
+        n_samples (int): The number of samples in the sum.
         max_modes (int, optional): Maximum number of eigenmodes to use for template
             construction.
         low_sigma (float, optional): Sigma multiplier for low number of tones.
@@ -700,18 +708,15 @@ def _compute_templates(
         high_sigma (float, optional): Sigma multiplier for high number of tones.
 
     Returns:
-        (npt.NDarray): Templates for noise removal (2 x M x N_samples).
-            Computed using the first M eigenmodes of the correlation matrix.
+        (npt.NDarray): Weights of the tones (2 x N_tone x M) in the first M eigenmodes
+            of the correlation matrix. The templates are the weighted sums of the
+            mean-subtracted tones.
     """
-    # Subtract the mean from each detector
-    deproj = data - np.mean(data, axis=-1, keepdims=True)
-    deproj_flat = deproj / np.std(deproj, axis=-1, keepdims=True)
-    n_tones = data.shape[1]
+    n_tones = covariance.shape[1]
 
     # Create a separate correlation matrix for all data channels
-    correlation_matrices = np.matmul(
-        deproj_flat, np.conj(np.transpose(deproj, axes=(0, 2, 1)))
-    )
+    std = np.sqrt(np.diagonal(covariance, axis1=1, axis2=2) / n_samples)
+    correlation_matrices = covariance / std[:, :, np.newaxis]
 
     # Calculate the eigenmodes of the correlation matrices
     eigen_values, v = np.linalg.eig(correlation_matrices)
@@ -744,11 +749,75 @@ def _compute_templates(
     n_modes = min(n_modes, max_modes)
     _logger.debug(f'RemoveElectronincsNoise: Using {n_modes} eigen modes')
 
+    # The data is real, so only the real part of the weights matters
+    return np.real(sorted_v[:, :, :n_modes])
+
+
+def _compute_templates(
+    data: npt.NDArray | h5py.Dataset, tones: npt.NDArray, max_modes: int = 30
+) -> npt.NDArray:
+    """Compute templates for correlated noise removal.
+
+    Args:
+        data (npt.NDArray | h5py.Dataset): Input data (2 x N_tone x N_samples).
+        tones (npt.NDArray): Indices of the tones to make the templates from.
+        max_modes (int, optional): Maximum number of eigenmodes to use for template
+            construction.
+
+    Returns:
+        (npt.NDarray): Templates for noise removal (2 x M x N_samples).
+            Computed using the first M eigenmodes of the correlation matrix.
+    """
+    mean = compute_mean(data)[:, tones]
+    covariance = np.zeros((2, len(tones), len(tones)))
+    for _, block in iterate_time_blocks(data):
+        deproj = block[:, tones] - mean
+        covariance += np.matmul(deproj, np.transpose(deproj, axes=(0, 2, 1)))
+    weights = _compute_template_weights(covariance, data.shape[-1], max_modes=max_modes)
+
     # create templates based on the N_mode largest eigenmodes of each
-    templates = np.einsum('ijk,ijl->ikl', sorted_v[:, :, 0:n_modes], deproj)
+    templates = np.empty((2, weights.shape[2], data.shape[-1]))
+    for time_slice, block in iterate_time_blocks(data):
+        templates[..., time_slice] = np.matmul(
+            np.transpose(weights, axes=(0, 2, 1)), block[:, tones] - mean
+        )
 
     # subtract the mean again to be sure
-    return np.real(templates) - np.mean(np.real(templates), axis=(2))[:, :, np.newaxis]
+    templates -= np.mean(templates, axis=-1, keepdims=True)
+    return templates
+
+
+def _remove_templates(data: h5py.Dataset, templates: npt.NDArray):
+    """Subtract the mean and each template in turn from the data in place.
+
+    Args:
+        data (h5py.Dataset): The data to clean (2 x N_tone x N_samples).
+        templates (npt.NDArray): The templates to remove (2 x M x N_samples).
+    """
+    n_modes = templates.shape[1]
+    mean = compute_mean(data)
+    data_products = np.zeros((2, data.shape[1], n_modes))
+    for time_slice, block in iterate_time_blocks(data):
+        data_products += np.matmul(
+            block - mean, np.transpose(templates[..., time_slice], axes=(0, 2, 1))
+        )
+    template_products = np.matmul(templates, np.transpose(templates, axes=(0, 2, 1)))
+
+    # Fit each template to what is left after removing the ones before it. The templates
+    # aren't orthogonal, so account for what those have already removed.
+    corr = np.zeros_like(data_products)  # 2 x N_tones x N_modes
+    for i_mode in range(n_modes):
+        removed = np.einsum(
+            'ijk,ik->ij', corr[..., :i_mode], template_products[:, :i_mode, i_mode]
+        )
+        corr[..., i_mode] = (data_products[..., i_mode] - removed) / template_products[
+            :, i_mode, i_mode, np.newaxis
+        ]
+
+    for time_slice, block in iterate_time_blocks(data):
+        data[..., time_slice] = (
+            block - mean - np.matmul(corr, templates[..., time_slice])
+        )
 
 
 ELECTRONICS_NOISE_REMOVAL_STEPS_PER_CHANNEL = 4
@@ -839,8 +908,8 @@ class RemoveElectronicsNoise(DataRoutine):
             data_gain_phase = pdata.get_from_channel(
                 i_chan, 'time_ordered_data/data_gain_phase'
             )
-            clean_gain_phase = np.copy(data_gain_phase)
-            clean_gain_phase -= np.mean(clean_gain_phase, axis=-1, keepdims=True)
+            data_lp = data_gain_phase
+            temp_file = None
             if 0 < lp_filt_freq < fs / 2:
                 filt_sos = signal.butter(
                     BUTTER_ORDER,
@@ -850,9 +919,15 @@ class RemoveElectronicsNoise(DataRoutine):
                     output='sos',
                     analog=False,
                 )
-                data_lp = signal.sosfiltfilt(filt_sos, clean_gain_phase)
-            else:
-                data_lp = clean_gain_phase[:]
+                # The filtered data is only used for the templates, so keep it on disk
+                temp_file = h5py.File(tempfile.TemporaryFile(), mode='w')  # noqa: SIM115
+                data_lp = temp_file.create_dataset(
+                    'data_lp',
+                    shape=data_gain_phase.shape,
+                    dtype=data_gain_phase.dtype,
+                    chunks=data_gain_phase.chunks,
+                )
+                sosfiltfilt_in_chunks(filt_sos, data_gain_phase, data_lp)
 
             if context is not None:
                 step += 1
@@ -867,8 +942,10 @@ class RemoveElectronicsNoise(DataRoutine):
                 )
                 context.check_cancelled()
             templates = _compute_templates(
-                data_lp[:, selection_indices], max_modes=max_modes
+                data_lp, selection_indices, max_modes=max_modes
             )  # 2 x N_modes x N_samples
+            if temp_file is not None:
+                temp_file.close()
 
             if context is not None:
                 step += 1
@@ -886,20 +963,7 @@ class RemoveElectronicsNoise(DataRoutine):
             n_modes = templates.shape[1]
             _logger.info(f'{self.name}: Subtracting {n_modes} eigenmodes')
             eigenmodes.append(n_modes)
-            denominator = np.einsum('ijk,ijk->ij', templates, templates)  # 2 x N_modes
-
-            for i_mode in range(n_modes):
-                clean_gain_phase -= np.mean(clean_gain_phase, axis=-1, keepdims=True)
-                numerator = np.einsum(
-                    'ijk,ik->ij', clean_gain_phase, templates[:, i_mode]
-                )  # 2 x N_tones
-                corr = numerator / denominator[:, i_mode : i_mode + 1]  # 2 x N_tones
-                clean_gain_phase[:] = clean_gain_phase - np.einsum(
-                    'ij,ikl->ijl', corr, templates[:, i_mode : i_mode + 1]
-                )  # 2 x N_tones x N_samples
-
-            # Apply clean data
-            data_gain_phase[:] = clean_gain_phase
+            _remove_templates(data_gain_phase, templates)
 
             if context is not None:
                 step += 1
@@ -922,9 +986,7 @@ class RemoveElectronicsNoise(DataRoutine):
                 data_IQ,
                 -calibration_info['IQ_to_gain_phase_angle'],
             )
-            data_IQ[:] = data_IQ[:] - np.mean(
-                data_IQ[:], axis=-1, keepdims=True
-            )  # Mean center
+            subtract_mean(data_IQ)
             data_freq_diss = pdata.get_from_channel(
                 i_chan, 'time_ordered_data/data_freq_diss'
             )

@@ -6,6 +6,7 @@ from collections.abc import Collection
 from enum import StrEnum
 from pathlib import Path
 
+import h5py
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
@@ -25,6 +26,7 @@ from rfsocinterface.core.tasks import TaskContext
 from rfsocinterface.core.utils import (
     MetaEnum,
     ensure_path,
+    get_time_block_size,
 )
 
 _logger = logging.getLogger(__name__)
@@ -39,6 +41,48 @@ class PsdBasis(StrEnum, metaclass=MetaEnum):
     IQ = 'IQ'
     GAIN_PHASE = 'gain_phase'
     FREQ_DISS = 'freq_diss'
+
+
+def _welch_in_chunks(
+    data: h5py.Dataset,
+    norm: npt.NDArray | float,
+    tones: npt.NDArray,
+    fs: float,
+    n_per_segment: int,
+    n_cut: int = 0,
+) -> tuple[npt.NDArray, npt.NDArray]:
+    """Compute the PSD with :func:`scipy.signal.welch` without loading all the data.
+
+    Welch's method averages the PSDs of segments that overlap by half, so a few segments
+    are loaded at a time and their PSDs are averaged.
+
+    Arguments:
+        data (h5py.Dataset): The data (2 x N_tones x N_samples).
+        norm (npt.NDArray | float): What to divide the data by. Must broadcast with the
+            data.
+        tones (npt.NDArray): Indices of the tones to compute the PSD for.
+        fs (float): The sampling rate.
+        n_per_segment (int): The number of samples in each segment.
+        n_cut (int, optional): The number of samples to ignore at each end of the data.
+
+    Returns:
+        (tuple[npt.NDArray, npt.NDArray]): The frequencies and the PSD
+            (2 x len(tones) x N_freq).
+    """
+    n_overlap = n_per_segment // 2
+    step = n_per_segment - n_overlap
+    n_samples = data.shape[-1] - 2 * n_cut
+    n_segments = (n_samples - n_overlap) // step
+    segments_per_block = max(1, get_time_block_size(data) // step)
+
+    psd = 0
+    for first in range(0, n_segments, segments_per_block):
+        n_in_block = min(segments_per_block, n_segments - first)
+        start = n_cut + first * step
+        block = data[..., start : start + n_in_block * step + n_overlap] / norm
+        freq, block_psd = signal.welch(block[:, tones], fs, nperseg=n_per_segment)
+        psd = psd + block_psd * (n_in_block / n_segments)
+    return freq, psd
 
 
 @register_routine
@@ -153,18 +197,16 @@ class ComputeNoisePSD(DataRoutine):
                 )
                 match basis:
                     case PsdBasis.IQ:
-                        data = pdata.get_data_IQ(i_chan)[:]
+                        data = pdata.get_data_IQ(i_chan)
+                        norm = 1
                     case PsdBasis.GAIN_PHASE:
-                        data = pdata.get_data_gain_phase(i_chan)[
-                            :
-                        ] / pdata.get_carrier_amplitude_norm(i_chan)
+                        data = pdata.get_data_gain_phase(i_chan)
+                        norm = pdata.get_carrier_amplitude_norm(i_chan)
                     case PsdBasis.FREQ_DISS:
                         f = pdata.get_detector_f(i_chan)
                         f[pdata.get_offres_ind(i_chan)] = 1
-                        data = (
-                            pdata.get_data_freq_diss(i_chan)
-                            / f[np.newaxis, :, np.newaxis]
-                        )
+                        data = pdata.get_data_freq_diss(i_chan)
+                        norm = f[np.newaxis, :, np.newaxis]
                     case _:
                         raise ValueError(
                             f'{self.name}: Cannot compute noise PSD for '
@@ -172,13 +214,13 @@ class ComputeNoisePSD(DataRoutine):
                         )
 
                 # Compute the PSD
-                data = data[
-                    ..., this_selection_indices, n_samples_to_cut:-n_samples_to_cut
-                ]
-                this_freq, this_psd = signal.welch(
+                this_freq, this_psd = _welch_in_chunks(
                     data,
-                    pdata.get_fs(i_chan),
-                    nperseg=n_samples_per_block,
+                    norm,
+                    this_selection_indices,
+                    fs=pdata.get_fs(i_chan),
+                    n_per_segment=n_samples_per_block,
+                    n_cut=n_samples_to_cut,
                 )
                 freq[:] = this_freq
                 psd[:, i_tone : i_tone + this_selection_indices.size] = this_psd

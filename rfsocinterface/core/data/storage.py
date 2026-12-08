@@ -40,6 +40,7 @@ from rfsocinterface.core.data.utils import (
     interpolate_missing_data,
     interpolate_timestamp_streaming,
     rotate_basis,
+    subtract_mean,
     summarize_alignment,
 )
 from rfsocinterface.core.params import DEFAULT_DFOVERF_PER_MK
@@ -2151,7 +2152,7 @@ class ProcessedData(DataStorage):
                 context.check_cancelled()
             # First mean center IQ data
             _logger.info('ProcessedData: Generating calibrated data...')
-            data_IQ[:] = data_IQ[:] - np.mean(data_IQ, axis=-1, keepdims=True)
+            subtract_mean(data_IQ)
             generate_calibrated_data(
                 data_IQ,
                 data_freq_diss,

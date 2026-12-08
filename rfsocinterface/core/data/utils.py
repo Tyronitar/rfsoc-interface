@@ -18,6 +18,7 @@ from numpy.polynomial import polynomial as poly
 from rfsocinterface.core.utils import (
     argclosest,
     build_interp_map,
+    iterate_time_blocks,
 )
 
 _logger = logging.getLogger(__name__)
@@ -177,25 +178,35 @@ def compute_df_per_mK(
     return dfoverf_per_mK * detector_f * amps
 
 
-# TODO: Optimize this for chunked data
 def rotate_basis(
     in_data: h5py.Dataset,
     out_data: h5py.Dataset,
     rotation_angle: npt.NDArray,
 ):
     """Compute change of basis, rotating with the specified angle."""
-    out_data[0] = (
-        np.cos(rotation_angle)[:, np.newaxis] * in_data[0]
-        - np.sin(rotation_angle)[:, np.newaxis] * in_data[1]
-    )
-
-    out_data[1] = (
-        np.sin(rotation_angle)[:, np.newaxis] * in_data[0]
-        + np.cos(rotation_angle)[:, np.newaxis] * in_data[1]
-    )
+    cos = np.cos(rotation_angle)[:, np.newaxis]
+    sin = np.sin(rotation_angle)[:, np.newaxis]
+    for block, data in iterate_time_blocks(in_data):
+        out_data[..., block] = np.stack(
+            (cos * data[0] - sin * data[1], sin * data[0] + cos * data[1])
+        )
 
 
-# TODO: Optimize this for chunked data
+def compute_mean(data: h5py.Dataset) -> npt.NDArray:
+    """Compute the mean over time, keeping the time axis."""
+    total = np.zeros((*data.shape[:-1], 1))
+    for _, block in iterate_time_blocks(data):
+        total += np.sum(block, axis=-1, keepdims=True)
+    return total / data.shape[-1]
+
+
+def subtract_mean(data: h5py.Dataset):
+    """Subtract the mean over time from the data in place."""
+    mean = compute_mean(data)
+    for block, values in iterate_time_blocks(data):
+        data[..., block] = values - mean
+
+
 def generate_calibrated_data(
     data_IQ: h5py.Dataset,
     data_freq_diss: h5py.Dataset,
@@ -209,17 +220,15 @@ def generate_calibrated_data(
     # need to optimally weight the data based on the response
     # in each direction (assuming the noise is identical in I and Q)
     # this will then yield data_f
-    rotate_basis(
-        data_IQ[:] / adc_units_to_hz[np.newaxis, :, np.newaxis],
-        data_freq_diss,
-        IQ_to_freq_diss_angle,
-    )
-    # Finally, we need to get data_mK
-    with np.errstate(divide='ignore', invalid='ignore'):
-        data_mK[:] = np.divide(
-            data_freq_diss[0],
-            df_per_mK[:, np.newaxis],
-        )
+    cos = np.cos(IQ_to_freq_diss_angle)[:, np.newaxis]
+    sin = np.sin(IQ_to_freq_diss_angle)[:, np.newaxis]
+    for block, data in iterate_time_blocks(data_IQ):
+        i_hz, q_hz = data / adc_units_to_hz[np.newaxis, :, np.newaxis]
+        data_f = cos * i_hz - sin * q_hz
+        data_freq_diss[..., block] = np.stack((data_f, sin * i_hz + cos * q_hz))
+        # Finally, we need to get data_mK
+        with np.errstate(divide='ignore', invalid='ignore'):
+            data_mK[..., block] = np.divide(data_f, df_per_mK[:, np.newaxis])
 
 
 #
