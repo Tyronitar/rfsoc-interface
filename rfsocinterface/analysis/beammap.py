@@ -2,13 +2,19 @@
 
 import logging
 import typing
+from dataclasses import dataclass
 from typing import ClassVar
 
 import numpy as np
 import numpy.typing as npt
 import tqdm
+from matplotlib import rcParams
+from matplotlib.axes import Axes
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.colorbar import Colorbar
 from matplotlib.figure import Figure
+from matplotlib.image import AxesImage
+from matplotlib.lines import Line2D
 from matplotlib.offsetbox import AnchoredText
 from matplotlib.patches import Rectangle
 from mpl_toolkits.axes_grid1 import make_axes_locatable
@@ -320,6 +326,45 @@ class AnalyzeBeamMap(DataRoutine):
         return RoutineResult(created={'input': self.produces})
 
 
+# Right margin and space between the panels on the pages for individual tones. These are
+# the most that tight_layout needed for a sample of tones from 7 beam maps taken in
+# October and November 2026.
+_TONE_PAGE_RIGHT = 0.919
+_TONE_PAGE_WSPACE = 0.2
+
+
+@dataclass
+class _TonePage:
+    """The parts of the page for an individual tone that change between tones."""
+
+    fig: Figure
+    ax: Axes
+    ax_zoom: Axes
+    im: AxesImage
+    im_zoom: AxesImage
+    colorbar: Colorbar
+    center: Line2D
+    stats: AnchoredText | None = None
+
+    def set_data(self, data: npt.NDArray):
+        """Replace the map and update the color scale."""
+        self.im.set_data(data)
+        self.im_zoom.set_data(data)
+        self.im.autoscale()  # The norm is shared by both images and the colorbar
+        self.draw_colorbar_as_vectors()
+
+    def draw_colorbar_as_vectors(self):
+        """Stop the colorbar from being rasterized.
+
+        Matplotlib rasterizes colorbars by default, every time that they are updated.
+        In a PDF, that renders a full-page raster buffer and stores a cropped *view* of
+        it, which keeps the whole buffer (~24 MB at 300 dpi) alive until the PdfPages is
+        closed. Over hundreds of pages this exhausts memory, so draw the colorbar as
+        vectors instead (it's only a few hundred quads).
+        """
+        self.colorbar.solids.set_rasterized(False)
+
+
 @register_routine
 class PlotBeamMap(DataRoutine):
     """Plot a beam map, post-analysis."""
@@ -505,12 +550,11 @@ class PlotBeamMap(DataRoutine):
 
         # Create individul plots for each tone
         _logger.info(f'{self.name}: Creating individual resonance plots...')
+        # Making a figure is slow, so reuse them and only replace their contents
+        pages: dict[bool, _TonePage] = {}
         for i_loop, i_tone_absolute in tqdm.tqdm(enumerate(tones_to_plot)):
             if i_loop == tones_to_plot.size // 2:
                 _logger.info(f'{self.name}: Halfway done creating individual plots...')
-
-            fig = self._new_figure(figsize=(12, 5.5))
-            ax, ax_zoom = fig.subplots(1, 2)
 
             # data_to_plot = np.flip(np.transpose(map_val[i_tone_absolute][::-1]), 1)
             data_to_plot = map_val[i_tone_absolute]
@@ -520,43 +564,20 @@ class PlotBeamMap(DataRoutine):
             data_to_plot /= np.nanmax(data_to_plot)
             # data_to_plot = 10 * np.log10(np.abs(data_to_plot))
 
-            imshow_kwargs = {
-                'extent': extent,
-                'aspect': 'equal',
-                'cmap': 'jet',
-                # Embed the raw map pixels in the PDF instead of an image resampled
-                # to the figure dpi. This keeps each image small regardless of dpi
-                # (the PdfPages backend holds every image in memory until it is
-                # closed) and keeps pixels sharp when zooming in on the PDF.
-                'interpolation': 'none',
-            }
-
-            # All map data
-            im = ax.imshow(data_to_plot, **imshow_kwargs)
-
-            # Zoomed-in map data (same color scale so the colorbar applies to both)
-            ax_zoom.imshow(data_to_plot, norm=im.norm, **imshow_kwargs)
-
-            # Color bar (shared, to the right of the zoomed panel)
-            divider = make_axes_locatable(ax_zoom)
-            cax = divider.append_axes('right', size='5%', pad=0.05)
-            cb = fig.colorbar(im, cax=cax)
-            cb.set_label(f'Normalized signal ({units})', rotation=270, labelpad=15)
-            # Matplotlib rasterizes colorbars by default. In a PDF, that renders a
-            # full-page raster buffer and stores a cropped *view* of it, which keeps
-            # the whole buffer (~24 MB at 300 dpi) alive until the PdfPages is
-            # closed. Over hundreds of pages this exhausts memory, so draw the
-            # colorbar as vectors instead (it's only a few hundred quads).
-            cb.solids.set_rasterized(False)
+            # Only leave room for the stats box if there is one
+            show_stats = bool(chanmask[i_tone_absolute] != 0)
+            page = pages.get(show_stats)
+            is_new_page = page is None
+            if is_new_page:
+                page = self._new_tone_page(data_to_plot, extent, units)
+                pages[show_stats] = page
+            else:
+                page.set_data(data_to_plot)
+            fig = page.fig
 
             # Center of bright source (full map only, so it doesn't hide the beam)
-            ax.plot(
-                az_center[i_tone_absolute],
-                za_center[i_tone_absolute],
-                marker='+',
-                color='white',
-                markersize=10,
-                mew=2,
+            page.center.set_data(
+                [az_center[i_tone_absolute]], [za_center[i_tone_absolute]]
             )
 
             # Zoom in around the beam
@@ -571,13 +592,14 @@ class PlotBeamMap(DataRoutine):
                 fwhm_az[i_tone_absolute],
                 fwhm_za[i_tone_absolute],
             )
-            ax_zoom.set_xlim(*x_lim)
-            ax_zoom.set_ylim(*y_lim)
+            page.ax_zoom.set_xlim(*x_lim)
+            page.ax_zoom.set_ylim(*y_lim)
 
             # Stats
-            show_stats = chanmask[i_tone_absolute] != 0
             if show_stats:
-                self._add_stats_text(
+                if page.stats is not None:
+                    page.stats.remove()
+                page.stats = self._add_stats_text(
                     fig,
                     extent,
                     amplitude[i_tone_absolute],
@@ -593,26 +615,13 @@ class PlotBeamMap(DataRoutine):
             title, facecolor = self._tone_title(
                 pdata, i_tone_absolute, detector_f[i_tone_absolute]
             )
-            if facecolor is not None:
-                fig.set_facecolor(facecolor)
-
-            for a in (ax, ax_zoom):
-                a.set_xlabel('X Position (deg)')
-                a.set_ylabel('Y Position (deg)')
-            ax.set_xlim(extent[0], extent[1])
-            ax.set_ylim(extent[2], extent[3])
-            ax.set_title('Full map')
-            ax_zoom.set_title('Beam (zoomed)')
+            fig.set_facecolor(
+                rcParams['figure.facecolor'] if facecolor is None else facecolor
+            )
             fig.suptitle(title)
 
-            # Leave room at the bottom for the stats box
-            fig.tight_layout(rect=(0, 0.14 if show_stats else 0, 1, 1))
-
-            # Outline the zoomed region on the full map. The connector lines are
-            # hidden since they cross the zoomed panel's tick labels.
-            indicator = ax.indicate_inset_zoom(ax_zoom, edgecolor='white', alpha=0.9)
-            for connector in indicator.connectors:
-                connector.set_visible(False)
+            if is_new_page:
+                self._set_tone_page_layout(page, bottom=0.14 if show_stats else 0)
 
             pdf.savefig(fig)
 
@@ -630,6 +639,76 @@ class PlotBeamMap(DataRoutine):
         """
         return Figure(dpi=self.params['dpi'], **kwargs)
 
+    def _new_tone_page(
+        self,
+        data: npt.NDArray,
+        extent: tuple[float, float, float, float],
+        units: str,
+    ) -> _TonePage:
+        """Create the page for an individual tone, without a layout."""
+        fig = self._new_figure(figsize=(12, 5.5))
+        ax, ax_zoom = fig.subplots(1, 2)
+
+        imshow_kwargs = {
+            'extent': extent,
+            'aspect': 'equal',
+            'cmap': 'jet',
+            # Embed the raw map pixels in the PDF instead of an image resampled
+            # to the figure dpi. This keeps each image small regardless of dpi
+            # (the PdfPages backend holds every image in memory until it is
+            # closed) and keeps pixels sharp when zooming in on the PDF.
+            'interpolation': 'none',
+        }
+
+        # All map data
+        im = ax.imshow(data, **imshow_kwargs)
+
+        # Zoomed-in map data (same color scale so the colorbar applies to both)
+        im_zoom = ax_zoom.imshow(data, norm=im.norm, **imshow_kwargs)
+
+        # Color bar (shared, to the right of the zoomed panel)
+        divider = make_axes_locatable(ax_zoom)
+        cax = divider.append_axes('right', size='5%', pad=0.05)
+        colorbar = fig.colorbar(im, cax=cax)
+        colorbar.set_label(f'Normalized signal ({units})', rotation=270, labelpad=15)
+        (center,) = ax.plot(
+            [], [], marker='+', color='white', markersize=10, markeredgewidth=2
+        )
+
+        for a in (ax, ax_zoom):
+            a.set_xlabel('X Position (deg)')
+            a.set_ylabel('Y Position (deg)')
+        ax.set_xlim(extent[0], extent[1])
+        ax.set_ylim(extent[2], extent[3])
+        ax.set_title('Full map')
+        ax_zoom.set_title('Beam (zoomed)')
+
+        page = _TonePage(fig, ax, ax_zoom, im, im_zoom, colorbar, center)
+        page.draw_colorbar_as_vectors()
+        return page
+
+    @staticmethod
+    def _set_tone_page_layout(page: _TonePage, bottom: float):
+        """Set the margins of a page, leaving the fraction `bottom` of it empty."""
+        page.fig.tight_layout(rect=(0, bottom, 1, 1))
+        # tight_layout leaves a placeholder that makes savefig draw everything twice
+        page.fig.set_layout_engine(None)
+        # The layout is reused for every tone, but the widths of the tick labels of the
+        # zoomed panel and the colorbar vary. Leave enough room for the widest ones.
+        margins = page.fig.subplotpars
+        page.fig.subplots_adjust(
+            right=min(margins.right, _TONE_PAGE_RIGHT),
+            wspace=max(margins.wspace, _TONE_PAGE_WSPACE),
+        )
+
+        # Outline the zoomed region on the full map. The connector lines are
+        # hidden since they cross the zoomed panel's tick labels.
+        indicator = page.ax.indicate_inset_zoom(
+            page.ax_zoom, edgecolor='white', alpha=0.9
+        )
+        for connector in indicator.connectors:
+            connector.set_visible(False)
+
     @staticmethod
     def _add_stats_text(
         fig: Figure,
@@ -641,7 +720,7 @@ class PlotBeamMap(DataRoutine):
         fwhm_za: float,
         az_center: float,
         za_center: float,
-    ):
+    ) -> AnchoredText:
         """Add a box with the beam fit statistics to the bottom of the figure.
 
         Values from failed fits (NaN, or absurd values like 1e285) are shown as
@@ -677,6 +756,7 @@ class PlotBeamMap(DataRoutine):
         # t.patch.set_alpha(0.25)
         # t.patch.set_color('black')
         fig.add_artist(t)
+        return t
 
     @staticmethod
     def _tone_title(
