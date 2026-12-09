@@ -736,7 +736,7 @@ class PlotBeamMap(DataRoutine):
         center_ok = PlotBeamMap._center_in_map(extent, az_center, za_center)
         bbox_pad = 0.3
         t = AnchoredText(
-            f'Amplitude = {fmt(amplitude * 1e5, "2f")}    '
+            f'Amplitude = {fmt(amplitude * 1e5, ".2f")}    '
             f'chisq = {fmt(chisq, ".3f", chisq >= 0)}    '
             f'snr = {fmt(snr, ".3f")}\n'
             f'fwhm_az = {fmt(fwhm_az, ".2f")}    '
