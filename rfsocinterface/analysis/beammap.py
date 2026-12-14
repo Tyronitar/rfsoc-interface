@@ -2,15 +2,14 @@
 
 import logging
 import typing
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import ClassVar
 
 import numpy as np
 import numpy.typing as npt
-import tqdm
 from matplotlib import rcParams
 from matplotlib.axes import Axes
-from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.colorbar import Colorbar
 from matplotlib.figure import Figure
 from matplotlib.image import AxesImage
@@ -30,6 +29,7 @@ from rfsocinterface.core.data import (
     get_extent,
     register_routine,
 )
+from rfsocinterface.core.parallel import PageGroup, save_pdf_pages, split_into_slices
 from rfsocinterface.core.tasks import TaskContext
 from rfsocinterface.core.utils import (
     BAD_RESONANCE_COLOR,
@@ -331,6 +331,8 @@ class AnalyzeBeamMap(DataRoutine):
 # October and November 2026.
 _TONE_PAGE_RIGHT = 0.919
 _TONE_PAGE_WSPACE = 0.2
+# Number of those pages to make at a time in each process
+_TONES_PER_GROUP = 25
 
 
 @dataclass
@@ -365,6 +367,146 @@ class _TonePage:
         self.colorbar.solids.set_rasterized(False)
 
 
+# The classes below hold everything that another process needs to draw some of the pages
+
+
+@dataclass
+class _GridPage:
+    """A page with the maps of many tones."""
+
+    routine: 'PlotBeamMap'
+    maps: npt.NDArray  # N_tones x N_za x N_az
+    extent: tuple[float, float, float, float]
+    chanmask: npt.NDArray
+
+    def draw(self) -> Iterator[Figure]:
+        """Yield the figure for the page."""
+        fig = self.routine._new_figure()  # noqa: SLF001
+        axes = fig.subplots(
+            self.routine.params['nrows'], self.routine.params['ncols'], squeeze=False
+        ).flatten()
+        for ax in axes:
+            ax.set_axis_off()
+        for ax, data, chanmask in zip(axes, self.maps, self.chanmask, strict=False):
+            ax.imshow(
+                data,
+                extent=self.extent,
+                aspect='equal',
+                cmap='jet',
+                interpolation='bilinear',
+            )
+
+            # Draw a rectangle around the subplot indicating off-resonance / bad tones
+            if chanmask != 1:
+                line_color = (
+                    OFF_RESONANCE_COLOR if chanmask == 0 else BAD_RESONANCE_COLOR
+                )
+                auto_axis = ax.axis()
+                rec = Rectangle(
+                    (auto_axis[0], auto_axis[2]),
+                    auto_axis[1] - auto_axis[0],
+                    auto_axis[3] - auto_axis[2],
+                    fill=False,
+                    lw=2,
+                    edgecolor=line_color,
+                )
+                rec = ax.add_patch(rec)
+                rec.set_clip_on(False)
+        yield fig
+
+
+@dataclass
+class _TonePages:
+    """Pages with the map of one tone each."""
+
+    routine: 'PlotBeamMap'
+    maps: npt.NDArray  # N_tones x N_za x N_az
+    map_az: npt.NDArray
+    map_za: npt.NDArray
+    extent: tuple[float, float, float, float]
+    dpix: float
+    units: str
+    has_stats: npt.NDArray
+    titles: Sequence[str]
+    facecolors: Sequence[str | None]
+    az_center: npt.NDArray
+    za_center: npt.NDArray
+    amplitude: npt.NDArray
+    snr: npt.NDArray
+    chisq: npt.NDArray
+    fwhm_az: npt.NDArray
+    fwhm_za: npt.NDArray
+
+    def draw(self) -> Iterator[Figure]:
+        """Yield the figure for each tone."""
+        # Making a figure is slow, so reuse them and only replace their contents
+        pages: dict[bool, _TonePage] = {}
+        for i, map_val in enumerate(self.maps):
+            # data = np.flip(np.transpose(map_val[::-1]), 1)
+            data = map_val - np.nanmedian(map_val)
+            data /= np.nanmax(data)
+            # data = 10 * np.log10(np.abs(data))
+
+            # Only leave room for the stats box if there is one
+            show_stats = bool(self.has_stats[i])
+            page = pages.get(show_stats)
+            is_new_page = page is None
+            if is_new_page:
+                page = self.routine._new_tone_page(data, self.extent, self.units)  # noqa: SLF001
+                pages[show_stats] = page
+            else:
+                page.set_data(data)
+            fig = page.fig
+
+            # Center of bright source (full map only, so it doesn't hide the beam)
+            page.center.set_data([self.az_center[i]], [self.za_center[i]])
+
+            # Zoom in around the beam
+            x_lim, y_lim = self.routine._zoom_limits(  # noqa: SLF001
+                data,
+                self.map_az,
+                self.map_za,
+                self.extent,
+                self.dpix,
+                self.az_center[i],
+                self.za_center[i],
+                self.fwhm_az[i],
+                self.fwhm_za[i],
+            )
+            page.ax_zoom.set_xlim(*x_lim)
+            page.ax_zoom.set_ylim(*y_lim)
+
+            # Stats
+            if show_stats:
+                if page.stats is not None:
+                    page.stats.remove()
+                page.stats = self.routine._add_stats_text(  # noqa: SLF001
+                    fig,
+                    self.extent,
+                    self.amplitude[i],
+                    self.chisq[i],
+                    self.snr[i],
+                    self.fwhm_az[i],
+                    self.fwhm_za[i],
+                    self.az_center[i],
+                    self.za_center[i],
+                )
+
+            # Indicate in plot title and face color if off-resonance / bad tone
+            facecolor = self.facecolors[i]
+            fig.set_facecolor(
+                rcParams['figure.facecolor'] if facecolor is None else facecolor
+            )
+            fig.suptitle(self.titles[i])
+
+            if is_new_page:
+                self.routine._set_tone_page_layout(  # noqa: SLF001
+                    page, bottom=0.14 if show_stats else 0
+                )
+
+            yield fig
+
+
 @register_routine
 class PlotBeamMap(DataRoutine):
     """Plot a beam map, post-analysis."""
@@ -397,6 +539,7 @@ class PlotBeamMap(DataRoutine):
         save_dir: str = DEFAULT_DATA_DIRECTORY,
         dpi: float = 100,
         zoom_half_width: float | None = None,
+        n_workers: int | None = None,
     ):
         """Initialize the PlotBeamMap routine.
 
@@ -420,6 +563,8 @@ class PlotBeamMap(DataRoutine):
                 region shown next to each individual beam map. If `None`, uses 1.5x
                 the larger fitted FWHM, falling back to 10% of the map size if the
                 fit failed. Defaults to `None`.
+            n_workers (int, optional): The most processes to use for plotting. Each one
+                uses a few hundred MB of memory. Defaults to `None`, which uses up to 8.
         """
         super().__init__(
             high_snr_percentile=high_snr_percentile,
@@ -430,6 +575,7 @@ class PlotBeamMap(DataRoutine):
             save_dir=save_dir,
             dpi=dpi,
             zoom_half_width=zoom_half_width,
+            n_workers=n_workers,
         )
 
     @typing.override
@@ -474,158 +620,57 @@ class PlotBeamMap(DataRoutine):
             else pdata.onres_ind
         )
 
-        # Initialize PDF
         savefile = self.params['savefile']
         if savefile is None:
             savefile = get_beammap_pdf_template(
                 pdata.date, pdata.setnum, data_dir=self.params['save_dir']
             )
-        pdf = PdfPages(savefile)
 
-        nrows = self.params['nrows']
-        ncols = self.params['ncols']
-        page_size = nrows * ncols
+        if old_format:
+            map_val = np.transpose(map_val, (0, 2, 1))
 
-        # Make scatter plot of beam centers
-        self._plot_beam_centers(
-            pdf,
-            az_center,
-            za_center,
-            amplitude,
-            extent,
-        )
-
-        # Create the big group plots
-        _logger.info(f'{self.name}: Creating grid pages...')
-        fig = self._new_figure()
-        axes = fig.subplots(nrows, ncols)
-        for ax in axes.flatten():
-            ax.set_axis_off()
-        i_subplot = 1
-        for i_loop, i_tone_absolute in enumerate(tones_to_plot):
-            if i_loop == tones_to_plot.size // 2:
-                _logger.info(f'{self.name}: Halfway done creating grid pages...')
-            ax = axes.flatten()[i_subplot - 1]
-            plot_data = map_val[i_tone_absolute]
-            if old_format:
-                plot_data = np.transpose(plot_data)
-            ax.imshow(
-                plot_data,
-                extent=extent,
-                aspect='equal',
-                cmap='jet',
-                interpolation='bilinear',
+        # The big group plots, and then individual plots for each tone
+        page_size = self.params['nrows'] * self.params['ncols']
+        groups: list[PageGroup] = []
+        for group in split_into_slices(tones_to_plot.size, page_size):
+            tones = tones_to_plot[group]
+            groups.append(_GridPage(self, map_val[tones], extent, chanmask[tones]))
+        for group in split_into_slices(tones_to_plot.size, _TONES_PER_GROUP):
+            tones = tones_to_plot[group]
+            titles, facecolors = zip(
+                *(self._tone_title(pdata, i, detector_f[i]) for i in tones),
+                strict=True,
             )
-
-            # Draw a rectangle around the subplot indicating off-resonance / bad tones
-            if chanmask[i_tone_absolute] != 1:
-                line_color = (
-                    OFF_RESONANCE_COLOR
-                    if chanmask[i_tone_absolute] == 0
-                    else BAD_RESONANCE_COLOR
-                )
-                auto_axis = ax.axis()
-                rec = Rectangle(
-                    (auto_axis[0], auto_axis[2]),
-                    auto_axis[1] - auto_axis[0],
-                    auto_axis[3] - auto_axis[2],
-                    fill=False,
-                    lw=2,
-                    edgecolor=line_color,
-                )
-                rec = ax.add_patch(rec)
-                rec.set_clip_on(False)
-
-            if i_subplot == page_size:
-                pdf.savefig(fig)
-                fig = self._new_figure()
-                axes = fig.subplots(nrows, ncols)
-                for ax in axes.flatten():
-                    ax.set_axis_off()
-                i_subplot = 0
-            i_subplot += 1
-
-        if i_subplot > 1:
-            pdf.savefig(fig)
-
-        # Create individul plots for each tone
-        _logger.info(f'{self.name}: Creating individual resonance plots...')
-        # Making a figure is slow, so reuse them and only replace their contents
-        pages: dict[bool, _TonePage] = {}
-        for i_loop, i_tone_absolute in tqdm.tqdm(enumerate(tones_to_plot)):
-            if i_loop == tones_to_plot.size // 2:
-                _logger.info(f'{self.name}: Halfway done creating individual plots...')
-
-            # data_to_plot = np.flip(np.transpose(map_val[i_tone_absolute][::-1]), 1)
-            data_to_plot = map_val[i_tone_absolute]
-            if old_format:
-                data_to_plot = np.transpose(data_to_plot)
-            data_to_plot -= np.nanmedian(data_to_plot)
-            data_to_plot /= np.nanmax(data_to_plot)
-            # data_to_plot = 10 * np.log10(np.abs(data_to_plot))
-
-            # Only leave room for the stats box if there is one
-            show_stats = bool(chanmask[i_tone_absolute] != 0)
-            page = pages.get(show_stats)
-            is_new_page = page is None
-            if is_new_page:
-                page = self._new_tone_page(data_to_plot, extent, units)
-                pages[show_stats] = page
-            else:
-                page.set_data(data_to_plot)
-            fig = page.fig
-
-            # Center of bright source (full map only, so it doesn't hide the beam)
-            page.center.set_data(
-                [az_center[i_tone_absolute]], [za_center[i_tone_absolute]]
-            )
-
-            # Zoom in around the beam
-            x_lim, y_lim = self._zoom_limits(
-                data_to_plot,
-                map_az,
-                map_za,
-                extent,
-                dpix,
-                az_center[i_tone_absolute],
-                za_center[i_tone_absolute],
-                fwhm_az[i_tone_absolute],
-                fwhm_za[i_tone_absolute],
-            )
-            page.ax_zoom.set_xlim(*x_lim)
-            page.ax_zoom.set_ylim(*y_lim)
-
-            # Stats
-            if show_stats:
-                if page.stats is not None:
-                    page.stats.remove()
-                page.stats = self._add_stats_text(
-                    fig,
+            groups.append(
+                _TonePages(
+                    self,
+                    map_val[tones],
+                    map_az,
+                    map_za,
                     extent,
-                    amplitude[i_tone_absolute],
-                    chisq[i_tone_absolute],
-                    snr[i_tone_absolute],
-                    fwhm_az[i_tone_absolute],
-                    fwhm_za[i_tone_absolute],
-                    az_center[i_tone_absolute],
-                    za_center[i_tone_absolute],
+                    dpix=dpix,
+                    units=units,
+                    has_stats=chanmask[tones] != 0,
+                    titles=titles,
+                    facecolors=facecolors,
+                    az_center=az_center[tones],
+                    za_center=za_center[tones],
+                    amplitude=amplitude[tones],
+                    snr=snr[tones],
+                    chisq=chisq[tones],
+                    fwhm_az=fwhm_az[tones],
+                    fwhm_za=fwhm_za[tones],
                 )
-
-            # Indicate in plot title and face color if off-resonance / bad tone
-            title, facecolor = self._tone_title(
-                pdata, i_tone_absolute, detector_f[i_tone_absolute]
             )
-            fig.set_facecolor(
-                rcParams['figure.facecolor'] if facecolor is None else facecolor
-            )
-            fig.suptitle(title)
 
-            if is_new_page:
-                self._set_tone_page_layout(page, bottom=0.14 if show_stats else 0)
-
-            pdf.savefig(fig)
-
-        pdf.close()
+        save_pdf_pages(
+            savefile,
+            groups,
+            summary=[self._plot_beam_centers(az_center, za_center, amplitude, extent)],
+            n_workers=self.params['n_workers'],
+            context=context,
+            label=f'{self.name}: Plotting beam maps...',
+        )
         return RoutineResult()
 
     def _new_figure(self, **kwargs) -> Figure:
@@ -858,12 +903,11 @@ class PlotBeamMap(DataRoutine):
 
     def _plot_beam_centers(
         self,
-        pdf: PdfPages,
         az_center: npt.NDArray,
         za_center: npt.NDArray,
         amplitude: npt.NDArray,
         extent: tuple[float, float, float, float],
-    ):
+    ) -> Figure:
         """Create a scatter plot of the beam cetners for each resonator."""
         high_snr_percentile = self.params['high_snr_percentile']
 
@@ -881,7 +925,7 @@ class PlotBeamMap(DataRoutine):
         ax.set_ylim(extent[2], extent[3])
         ax.set_xlabel('X Position (deg)')
         ax.set_ylabel('Y Position (deg)')
-        pdf.savefig(fig)
+        return fig
 
 
 def combine_polarized_beammaps(

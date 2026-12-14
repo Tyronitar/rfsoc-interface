@@ -1,0 +1,102 @@
+"""Tests for the pages that PlotPSD and PlotBeamMap draw in other processes."""
+
+import pickle
+
+import numpy as np
+import pytest
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+from rfsocinterface.analysis import beammap
+from rfsocinterface.analysis.beammap import PlotBeamMap, _GridPage, _TonePages
+from rfsocinterface.analysis.psd import _TonePsdPages
+
+N_TONES = 4
+
+
+def _render(group):
+    """Draw each page of a group to an image."""
+    images = []
+    for fig in pickle.loads(pickle.dumps(group)).draw():
+        canvas = FigureCanvasAgg(fig)
+        canvas.draw()
+        images.append(np.array(canvas.buffer_rgba()))
+    return images
+
+
+def _psd_pages(tones, offres=True):
+    rng = np.random.default_rng(0)
+    freq = np.linspace(0.1, 60, 200)
+    psd = 10 ** rng.uniform(-18, -14, size=(2, N_TONES, freq.size))
+    psd *= 10.0 ** np.arange(N_TONES)[:, np.newaxis]  # Every page has other limits
+    return _TonePsdPages(
+        freq=freq,
+        psd=psd[:, tones],
+        titles=[f'Tone {i}' for i in range(N_TONES)][tones],
+        offres_median=np.median(psd, axis=1) if offres else None,
+        offres_norm=np.arange(1, N_TONES + 1)[tones],
+    )
+
+
+def _beam_map_pages(tones):
+    az, za = np.linspace(4, 6, 40), np.linspace(88, 89, 20)
+    az_center = np.array([4.5, 5.0, np.nan, 5.5])
+    za_center = np.array([88.4, 88.5, np.nan, 88.6])
+    maps = np.stack(
+        [
+            np.exp(-((az - x) ** 2 + (za[:, np.newaxis] - y) ** 2) / 0.01)
+            for x, y in zip(az_center, za_center, strict=True)
+        ]
+    )  # The map of the tone with the failed fit is all NaN
+    values = np.arange(1.0, N_TONES + 1)
+    return _TonePages(
+        PlotBeamMap(),
+        maps[tones],
+        az,
+        za,
+        extent=(4, 6, 89, 88),
+        dpix=0.05,
+        units='df/f',
+        has_stats=np.array([True, False, True, True])[tones],
+        titles=[f'Tone {i}' for i in range(N_TONES)][tones],
+        facecolors=[None, 'lightgrey', 'lightcoral', None][tones],
+        az_center=az_center[tones],
+        za_center=za_center[tones],
+        amplitude=values[tones],
+        snr=values[tones],
+        chisq=values[tones],
+        fwhm_az=values[tones] / 20,
+        fwhm_za=values[tones] / 20,
+    )
+
+
+@pytest.mark.filterwarnings('ignore:All-NaN slice encountered')
+@pytest.mark.parametrize(
+    'make_pages',
+    [_psd_pages, lambda tones: _psd_pages(tones, offres=False), _beam_map_pages],
+    ids=['psd', 'psd_without_offres', 'beam_map'],
+)
+def test_reused_figures_match_new_ones(make_pages, monkeypatch):
+    """Nothing from the previous tones is left on a page."""
+    # The layout is set by the first tone if its labels need more room than these
+    # margins leave. Use larger margins so that only the contents are compared.
+    monkeypatch.setattr(beammap, '_TONE_PAGE_RIGHT', 0.85)
+    monkeypatch.setattr(beammap, '_TONE_PAGE_WSPACE', 0.4)
+
+    images = _render(make_pages(slice(None)))
+    assert len(images) == N_TONES
+    for i, image in enumerate(images):
+        (new_image,) = _render(make_pages(slice(i, i + 1)))
+        np.testing.assert_array_equal(image, new_image)
+
+
+def test_grid_page():
+    """A page that isn't full is still drawn."""
+    page = _GridPage(
+        PlotBeamMap(nrows=2, ncols=3),
+        np.random.default_rng(0).random((N_TONES, 20, 40)),
+        extent=(4, 6, 89, 88),
+        chanmask=np.array([1, 0, -1, 1]),
+    )
+    (fig,) = page.draw()
+    assert [len(ax.images) for ax in fig.axes] == [1, 1, 1, 1, 0, 0]
+    assert [len(ax.patches) for ax in fig.axes] == [0, 1, 1, 0, 0, 0]
