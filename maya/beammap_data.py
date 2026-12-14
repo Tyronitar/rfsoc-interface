@@ -49,15 +49,20 @@ if __name__ == '__main__':
     # save_beammap(date, 1007, '20261028_set1007_tile2_V_pol_OLD.h5')
     # save_beammap(date, 1009, '20261028_set1009_tile2_H_pol_OLD.h5')
 
-    date = '20261105'
-    # save_beammap(date, 1001, '20261105_set1001_tile3_H_pol_v1.h5')
-    # save_beammap(date, 1002, '20261105_set1002_tile3_source_off.h5')
-    # save_beammap(date, 1003, '20261105_set1003_tile3_V_pol_v1.h5')
-    # save_beammap(date, 1004, '20261105_set1004_tile3_H_pol_v2.h5')
-    # save_beammap(date, 1005, '20261105_set1005_tile3_V_pol_v2.h5')
-    save_beammap(date, 1001, '20261105_set1001_tile3_H_pol_v1_clean.h5')
-    save_beammap(date, 1002, '20261105_set1002_tile3_source_off_clean.h5')
-    save_beammap(date, 1003, '20261105_set1003_tile3_V_pol_v1_clean.h5')
-    save_beammap(date, 1004, '20261105_set1004_tile3_H_pol_v2_clean.h5')
-    save_beammap(date, 1005, '20261105_set1005_tile3_V_pol_v2_clean.h5')
+    # date = '20261105'
+    # # save_beammap(date, 1001, '20261105_set1001_tile3_H_pol_v1.h5')
+    # # save_beammap(date, 1002, '20261105_set1002_tile3_source_off.h5')
+    # # save_beammap(date, 1003, '20261105_set1003_tile3_V_pol_v1.h5')
+    # # save_beammap(date, 1004, '20261105_set1004_tile3_H_pol_v2.h5')
+    # # save_beammap(date, 1005, '20261105_set1005_tile3_V_pol_v2.h5')
+    # save_beammap(date, 1001, '20261105_set1001_tile3_H_pol_v1_clean.h5')
+    # save_beammap(date, 1002, '20261105_set1002_tile3_source_off_clean.h5')
+    # save_beammap(date, 1003, '20261105_set1003_tile3_V_pol_v1_clean.h5')
+    # save_beammap(date, 1004, '20261105_set1004_tile3_H_pol_v2_clean.h5')
+    # save_beammap(date, 1005, '20261105_set1005_tile3_V_pol_v2_clean.h5')
+
+    date = '20261211'
+    save_beammap(date, 1006, '20261211_set1006_tile2_source_off.h5')
+    save_beammap(date, 1007, '20261211_set1007_tile2_H_pol.h5')
+    save_beammap(date, 1008, '20261211_set1008_tile2_V_pol.h5')
 
