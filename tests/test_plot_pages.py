@@ -2,13 +2,14 @@
 
 import pickle
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from rfsocinterface.analysis import beammap
 from rfsocinterface.analysis.beammap import PlotBeamMap, _GridPage, _TonePages
-from rfsocinterface.analysis.psd import _TonePsdPages
+from rfsocinterface.analysis.psd import PlotPSD, PsdBasis, _TonePsdPages
 
 N_TONES = 4
 
@@ -100,3 +101,49 @@ def test_grid_page():
     (fig,) = page.draw()
     assert [len(ax.images) for ax in fig.axes] == [1, 1, 1, 1, 0, 0]
     assert [len(ax.patches) for ax in fig.axes] == [0, 1, 1, 0, 0, 0]
+
+
+class _FakeData(dict):
+    """The parts of ProcessedData that PlotPSD uses."""
+
+    onres_ind = np.arange(N_TONES - 1)
+    offres_ind = np.array([N_TONES - 1])
+    adc_units_to_hz = np.ones(N_TONES)
+
+    def detector_f(self):
+        return np.full(N_TONES, 1e9)
+
+    def get_relative_tone_index(self, i_tone):
+        return 0, i_tone
+
+    def get_tile_name(self, i_chan):
+        return f'Tile {i_chan}'
+
+
+@pytest.mark.parametrize('show', [True, False])
+def test_show_psd(show, monkeypatch, tmp_path):
+    """Only the plot of all on-resonance tones is shown, once the file is saved."""
+    pages = _psd_pages(slice(None))
+    pdata = _FakeData(
+        {
+            f'psd/{PsdBasis.FREQ_DISS}': {
+                'selection_indices': np.arange(N_TONES),
+                'freq': pages.freq,
+                'psd': pages.psd,
+            }
+        }
+    )
+    savefile = tmp_path / 'psd.pdf'
+    shown = []
+
+    def fake_show():
+        assert savefile.exists()
+        shown.append([plt.figure(i).axes[0].get_title() for i in plt.get_fignums()])
+
+    plt.close('all')
+    monkeypatch.setattr(plt, 'show', fake_show)
+    routine = PlotPSD(PsdBasis.FREQ_DISS, show=show, savefile=savefile, n_workers=1)
+    routine._run(pdata, [])  # noqa: SLF001
+
+    assert shown == ([['On-Resonance Tones']] if show else [])
+    assert not plt.get_fignums()

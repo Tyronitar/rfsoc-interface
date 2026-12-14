@@ -325,6 +325,7 @@ def plot_psd_df_over_f(
     axis_label_fontsize: int = 16,
     legend_fontsize: int = 14,
     tick_size: int = 14,
+    use_pyplot: bool = False,
 ) -> Figure | None:
     """Plot df/f noise for a single resonator.
 
@@ -359,8 +360,8 @@ def plot_psd_df_over_f(
             None.
         add_legend (bool, optional): Whether to add a legend to the plot. Defaults to
             True.
-        figure_kwargs (dict, optional): Keyword arguments to pass to `plt.figure` if a
-            new figure is created. Defaults to {}.
+        figure_kwargs (dict, optional): Keyword arguments to pass to the figure if a
+            new one is created. Defaults to {}.
         freq_color (str, optional): Color to use for the frequency PSD. Defaults to 'b'
             (blue).
         diss_color (str, optional): Color to use for the dissipation PSD. Defaults to
@@ -374,6 +375,9 @@ def plot_psd_df_over_f(
             16.
         legend_fontsize (int, optional): Font size for the legend. Defaults to 14.
         tick_size (int, optional): Font size for the tick labels. Defaults to 14.
+        use_pyplot (bool, optional): Whether to create a new figure with pyplot, so that
+            `plt.show` displays it. It then stays in memory until it is closed with
+            `plt.close`. Defaults to False.
 
     Returns:
         (Figure | None): If no `ax` was provided, a new figure is generated to
@@ -385,8 +389,8 @@ def plot_psd_df_over_f(
 
     # Create figure if needed
     if ax is None:
-        # fig = plt.figure(**figure_kwargs)
-        fig = Figure(**figure_kwargs)
+        make_figure = plt.figure if use_pyplot else Figure
+        fig = make_figure(**figure_kwargs)
         ax = fig.add_subplot()
 
         # Setup plot
@@ -828,9 +832,8 @@ class PlotPSD(DataRoutine):
                         error_band_max_percentile=error_band_max_percentile,
                         add_legend=True,
                         show_flat_spectrum_level=True,
+                        use_pyplot=self.params['show'],
                     )
-                    if self.params['show']:
-                        plt.show()
 
                     # Plot individual tones
                     tone_titles = []
@@ -862,13 +865,19 @@ class PlotPSD(DataRoutine):
                         )
                         for group in split_into_slices(tones.size, TONES_PER_GROUP)
                     ]
-                    save_pdf_pages(
-                        pdf_path,
-                        groups,
-                        summary=[onres_fig],
-                        n_workers=self.params['n_workers'],
-                        context=context,
-                        label=f'{self.name}: Plotting individual tones...',
-                    )
-                    plt.close(onres_fig)
+                    try:
+                        save_pdf_pages(
+                            pdf_path,
+                            groups,
+                            summary=[onres_fig],
+                            n_workers=self.params['n_workers'],
+                            context=context,
+                            label=f'{self.name}: Plotting individual tones...',
+                        )
+                        # Show the plot after saving it, since resizing the window would
+                        # also change the size of the page
+                        if self.params['show']:
+                            plt.show()
+                    finally:
+                        plt.close(onres_fig)
         return RoutineResult()
