@@ -1511,9 +1511,9 @@ class ConsolidatedData(DataStorage):
                 'data_IQ',
                 shape=(2, n_tones, n_samples_ds),
                 dtype=np.float64,
+                # Not compressed, because noisy floats only shrink by 10-20% and it
+                # makes every read and write several times slower
                 chunks=chunk_shape_3d_ds,
-                compression='lzf',
-                shuffle=True,
             )
             # Telescope positions
             telescope_az = time_ordered_data_group.create_dataset(
@@ -1578,8 +1578,6 @@ class ConsolidatedData(DataStorage):
                 shape=(2, n_tones, n_samples),
                 dtype=np.float64,
                 chunks=chunk_shape_3d,
-                compression='lzf',
-                shuffle=True,
             )
             temp_pps = temp_data.create_dataset(
                 'temp_pps',
@@ -2005,10 +2003,10 @@ class ProcessedData(DataStorage):
 
             # Initialize caliibration-related datasets
             data_gain_phase = time_ordered_data_group.create_dataset_like(
-                'data_gain_phase', data_IQ
+                'data_gain_phase', data_IQ, compression=None, shuffle=False
             )
             data_freq_diss = time_ordered_data_group.create_dataset_like(
-                'data_freq_diss', data_IQ
+                'data_freq_diss', data_IQ, compression=None, shuffle=False
             )
             mK_chunks = compute_chunk_shape((n_tones,), 8, max_chunk_size=n_samples)
             data_mK = time_ordered_data_group.create_dataset(
