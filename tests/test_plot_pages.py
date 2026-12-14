@@ -11,7 +11,8 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from rfsocinterface.analysis import beammap
 from rfsocinterface.analysis.beammap import PlotBeamMap, _GridPage, _TonePages
 from rfsocinterface.analysis.psd import PlotPSD, PsdBasis, _TonePsdPages
-from rfsocinterface.core.sweeps import LoSweepData
+from rfsocinterface.core.sweeps import LoSweepData, PowerSweepData
+from rfsocinterface.core.utils import ChanmaskValue
 
 N_TONES = 4
 
@@ -193,6 +194,53 @@ def test_cancel_new_resonance_pages(tmp_path):
         savefile=savefile,
         callback=sweep.cancel_plot,
         n_workers=2,
+    )
+    assert sweep.plotting_canceled()
+    assert not sweep.was_plotted()
+    assert savefile.read_text() == 'old'
+
+
+def _power_sweep(n_tones):
+    power_levels = np.linspace(-6, 8, 8)
+    sweep = PowerSweepData(
+        np.zeros(n_tones), 400e6, [_sweep(n_tones)], power_levels, 15.0, 15.0
+    )
+    sweep.sweeps[0].chanmask[::5] = ChanmaskValue.OFF_RESONANCE
+    rng = np.random.default_rng(0)
+    sweep._power_level_non_linear = rng.uniform(0, 4, n_tones)  # noqa: SLF001
+    sweep._non_linear_slope = np.full(n_tones, 1e-5)  # noqa: SLF001
+    sweep._df = -1e-5 * rng.random((n_tones, power_levels.size))  # noqa: SLF001
+    sweep._good_powers_mask = power_levels < rng.uniform(3, 9, (n_tones, 1))  # noqa: SLF001
+    sweep._fitted = True  # noqa: SLF001
+    return sweep
+
+
+@pytest.mark.parametrize('n_workers', [1, 2])
+def test_readout_power_pages(n_workers, tmp_path):
+    """There is one callback for each plot, and the histogram is on the last page."""
+    sweep = _power_sweep(n_tones=30)  # 24 on resonance
+    callbacks = []
+    savefile = tmp_path / 'powers.pdf'
+    sweep.plot_optimal_readout_powers(
+        savefile,
+        nrows=2,
+        ncols=2,
+        callback=lambda: callbacks.append(None),
+        n_workers=n_workers,
+    )
+    assert sweep.was_plotted()
+    assert len(callbacks) == sweep.n_plots
+    with pikepdf.open(savefile) as pdf:
+        assert len(pdf.pages) == 6 + 1
+
+
+def test_cancel_readout_power_pages(tmp_path):
+    """Cancelling keeps the existing file."""
+    sweep = _power_sweep(n_tones=30)
+    savefile = tmp_path / 'powers.pdf'
+    savefile.write_text('old')
+    sweep.plot_optimal_readout_powers(
+        savefile, nrows=1, ncols=1, callback=sweep.cancel_plot, n_workers=2
     )
     assert sweep.plotting_canceled()
     assert not sweep.was_plotted()
