@@ -2,7 +2,8 @@
 
 import logging
 import typing
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
@@ -10,7 +11,6 @@ import h5py
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
-import tqdm
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.figure import Figure
 from scipy import signal
@@ -22,6 +22,7 @@ from rfsocinterface.core.data import (
     register_routine,
 )
 from rfsocinterface.core.data.storage import decode_tone_indices
+from rfsocinterface.core.parallel import save_pdf_pages, split_into_slices
 from rfsocinterface.core.tasks import TaskContext
 from rfsocinterface.core.utils import (
     MetaEnum,
@@ -35,6 +36,8 @@ XLIM = (0.1, 250)
 YLIM = (-110, -60)
 # Font size of the titles of the plots for individual tones
 TITLE_FONTSIZE = 14
+# Number of those plots to make at a time in each process
+TONES_PER_GROUP = 25
 
 
 class PsdBasis(StrEnum, metaclass=MetaEnum):
@@ -622,6 +625,48 @@ def plot_psd_dbc_hz(
     return None
 
 
+@dataclass
+class _TonePsdPages:
+    """Pages with the PSD of one tone each, to draw in another process."""
+
+    freq: npt.NDArray
+    psd: npt.NDArray  # 2 x N_tones x N_freq
+    titles: list[str]
+    offres_median: npt.NDArray | None  # 2 x N_freq
+    offres_norm: npt.NDArray  # N_tones
+
+    def draw(self) -> Iterator[Figure]:
+        """Yield the figure for each tone."""
+        # Making a figure and its layout is slow, so reuse the same one and only replace
+        # the data
+        fig = None
+        for i, title in enumerate(self.titles):
+            if fig is None:
+                ax = None
+            else:
+                ax = fig.axes[0]
+                for line in list(ax.lines):
+                    line.remove()
+                ax.relim()
+                ax.set_title(title, fontsize=TITLE_FONTSIZE)
+            offres_median = self.offres_median
+            if offres_median is not None:
+                offres_median = offres_median / self.offres_norm[i]
+            new_fig = plot_psd_df_over_f(
+                self.freq,
+                self.psd[:, i],
+                ax=ax,
+                offres_median=offres_median,
+                title=title,
+                title_fontsize=TITLE_FONTSIZE,
+                add_legend=True,
+                show_flat_spectrum_level=True,
+            )
+            if fig is None:
+                fig = new_fig
+            yield fig
+
+
 @register_routine
 class PlotPSD(DataRoutine):
     """Routine to plot noise PSDs in the specified bases.
@@ -643,6 +688,7 @@ class PlotPSD(DataRoutine):
         title: str | None = None,
         show: bool = False,
         savefile: Path | None = None,
+        n_workers: int | None = None,
     ):
         """Initialize the PlotPSD routine.
 
@@ -662,6 +708,9 @@ class PlotPSD(DataRoutine):
             savefile (Path, optional): Path to save the plots to as a PDF. If None, the
                 plots will be saved to the same directory as the data with a default
                 name based on the data file. Defaults to None.
+            n_workers (int, optional): The most processes to use for plotting the
+                individual tones. Each one uses a few hundred MB of memory. Defaults to
+                None, which uses up to 8.
         """
         super().__init__(
             bases=bases,
@@ -671,6 +720,7 @@ class PlotPSD(DataRoutine):
             title=title,
             show=show,
             savefile=savefile,
+            n_workers=n_workers,
         )
 
     @typing.override
@@ -768,67 +818,57 @@ class PlotPSD(DataRoutine):
                         offres_median = np.median(psd[:, offres_indices[0]], axis=1)
                     else:
                         offres_median = None
-                    with PdfPages(pdf_path) as pdf:
-                        # Plot all on-resonance tones
-                        onres_fig = plot_psd_df_over_f(
-                            freq,
-                            onres_psd,
-                            title=' - '.join(
-                                filter(None, (title, 'On-Resonance Tones'))
-                            ),
-                            show_error_band=show_error_band,
-                            error_band_min_percentile=error_band_min_percentile,
-                            error_band_max_percentile=error_band_max_percentile,
-                            add_legend=True,
-                            show_flat_spectrum_level=True,
-                        )
-                        if self.params['show']:
-                            plt.show()
-                        pdf.savefig(onres_fig)
-                        plt.close(onres_fig)
+                    # Plot all on-resonance tones
+                    onres_fig = plot_psd_df_over_f(
+                        freq,
+                        onres_psd,
+                        title=' - '.join(filter(None, (title, 'On-Resonance Tones'))),
+                        show_error_band=show_error_band,
+                        error_band_min_percentile=error_band_min_percentile,
+                        error_band_max_percentile=error_band_max_percentile,
+                        add_legend=True,
+                        show_flat_spectrum_level=True,
+                    )
+                    if self.params['show']:
+                        plt.show()
 
-                        # Plot individual tones. Making a figure and its layout is
-                        # slow, so reuse the same one and only replace the data.
-                        fig = None
-                        for i, i_tone_absolute in tqdm.tqdm(enumerate(tones)):
-                            f0 = detector_f[i_tone_absolute]
-                            if offres_median is not None:
-                                this_offres_median = (
-                                    offres_median
-                                    / (pdata.adc_units_to_hz[i_tone_absolute] * f0) ** 2
+                    # Plot individual tones
+                    tone_titles = []
+                    for i_tone_absolute in tones:
+                        i_chan, i_tone_relative = pdata.get_relative_tone_index(
+                            i_tone_absolute
+                        )
+                        # The name of the tile is too long to share a line
+                        tone_label = (
+                            f'Tone {i_tone_relative} '
+                            f'(f0 = {detector_f[i_tone_absolute] / 1e6:.3f} MHz)'
+                        )
+                        tone_titles.append(
+                            '\n'.join(
+                                filter(
+                                    None,
+                                    (title, pdata.get_tile_name(i_chan), tone_label),
                                 )
-                            else:
-                                this_offres_median = None
-                            i_chan, i_tone_relative = pdata.get_relative_tone_index(
-                                i_tone_absolute
                             )
-                            tile_name = pdata.get_tile_name(i_chan)
-                            # The name of the tile is too long to share a line
-                            tone_label = (
-                                f'Tone {i_tone_relative} (f0 = {f0 / 1e6:.3f} MHz)'
-                            )
-                            tone_title = '\n'.join(
-                                filter(None, (title, tile_name, tone_label))
-                            )
-                            if fig is None:
-                                ax = None
-                            else:
-                                ax = fig.axes[0]
-                                for line in list(ax.lines):
-                                    line.remove()
-                                ax.relim()
-                                ax.set_title(tone_title, fontsize=TITLE_FONTSIZE)
-                            new_fig = plot_psd_df_over_f(
-                                freq,
-                                psd[:, i],
-                                ax=ax,
-                                offres_median=this_offres_median,
-                                title=tone_title,
-                                title_fontsize=TITLE_FONTSIZE,
-                                add_legend=True,
-                                show_flat_spectrum_level=True,
-                            )
-                            if fig is None:
-                                fig = new_fig
-                            pdf.savefig(fig)
+                        )
+                    offres_norm = (pdata.adc_units_to_hz[:] * detector_f)[tones] ** 2
+                    groups = [
+                        _TonePsdPages(
+                            freq=freq,
+                            psd=psd[:, group],
+                            titles=tone_titles[group],
+                            offres_median=offres_median,
+                            offres_norm=offres_norm[group],
+                        )
+                        for group in split_into_slices(tones.size, TONES_PER_GROUP)
+                    ]
+                    save_pdf_pages(
+                        pdf_path,
+                        groups,
+                        summary=[onres_fig],
+                        n_workers=self.params['n_workers'],
+                        context=context,
+                        label=f'{self.name}: Plotting individual tones...',
+                    )
+                    plt.close(onres_fig)
         return RoutineResult()

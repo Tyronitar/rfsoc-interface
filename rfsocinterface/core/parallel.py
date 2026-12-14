@@ -11,13 +11,14 @@ import signal
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, wait
 from pathlib import Path
 from typing import Protocol
 
 import matplotlib as mpl
 import pikepdf
+import tqdm
 from loky import ProcessPoolExecutor
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.figure import Figure
@@ -151,12 +152,17 @@ class PageGroup(Protocol):
         """
 
 
+def _save_figures(figures: Iterable[Figure], path: Path):
+    """Save each figure to a page of a PDF."""
+    with PdfPages(path) as pdf:
+        for fig in figures:
+            pdf.savefig(fig)
+
+
 def _draw_group(args: tuple[PageGroup, Path]):
     """Save a group of pages to its own PDF."""
     group, path = args
-    with PdfPages(path) as pdf:
-        for fig in group.draw():
-            pdf.savefig(fig)
+    _save_figures(group.draw(), path)
 
 
 def _merge_pdfs(paths: Sequence[Path], output: Path):
@@ -178,7 +184,7 @@ def _merge_pdfs(paths: Sequence[Path], output: Path):
 def save_pdf_pages(
     path: Path | str,
     groups: Sequence[PageGroup],
-    summary: PageGroup | None = None,
+    summary: Sequence[Figure] = (),
     n_workers: int | None = None,
     context: TaskContext | None = None,
     label: str | None = None,
@@ -192,18 +198,18 @@ def save_pdf_pages(
         groups (Sequence[PageGroup]): The pages to draw, in order. Each group is drawn
             by one process. Groups should take at least a second or so, or sending them
             to the other processes takes longer than it saves.
-        summary (PageGroup, optional): Pages to put before the others. These are drawn
-            in the current process, so they don't need to be picklable.
+        summary (Sequence[Figure], optional): Figures to put on the first pages, before
+            the groups. Defaults to no figures.
         n_workers (int, optional): The most processes to use. Everything is drawn in the
             current process if it is 1. Defaults to None, see :func:`get_n_workers`.
         context (TaskContext, optional): Used to report progress after each group and to
             check for cancellation.
-        label (str, optional): The label to report the progress with.
+        label (str, optional): The label for the progress.
 
     Raises:
         TaskCancelled: If the task is cancelled.
     """
-    if summary is None and not groups:
+    if not summary and not groups:
         raise ValueError('There are no pages to save')
 
     # Resolve links, so that the file they point to is replaced instead of the link
@@ -213,9 +219,9 @@ def save_pdf_pages(
 
     with tempfile.TemporaryDirectory(prefix='rfsocinterface_pdf_') as temp_dir:
         summary_paths = []
-        if summary is not None:
+        if summary:
             summary_paths.append(Path(temp_dir) / 'summary.pdf')
-            _draw_group((summary, summary_paths[0]))
+            _save_figures(summary, summary_paths[0])
 
         group_paths = [Path(temp_dir) / f'{i}.pdf' for i in range(len(groups))]
         results = map_in_processes(
@@ -224,7 +230,8 @@ def save_pdf_pages(
             n_workers=n_workers,
             context=context,
         )
-        for n_done, _ in enumerate(results, start=1):
+        progress_bar = tqdm.tqdm(results, total=len(groups), desc=label)
+        for n_done, _ in enumerate(progress_bar, start=1):
             if context is not None:
                 context.progress(n_done, minimum=0, maximum=len(groups), label=label)
 

@@ -176,7 +176,7 @@ def test_workers_exit_if_parent_is_killed(tmp_path):
 
 def test_parallel_pages_match_serial(tmp_path):
     """Pages are in order and the same as when one process draws them."""
-    summary = Pages(np.full((1, 5), 50.0))
+    summary = list(Pages(np.full((1, 5), 50.0)).draw())
     context = FakeContext()
     save_pdf_pages(
         tmp_path / 'parallel.pdf',
