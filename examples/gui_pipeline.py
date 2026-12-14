@@ -129,7 +129,7 @@ if __name__ == '__main__':
     lp_filter_freq = 15
     hp_filter_freq = 0.03
 
-    ds_factor = 10
+    ds_factor = 16
 
     dataset = 'data_freq'
     datasets = ['.*/data_freq_diss']
@@ -140,6 +140,17 @@ if __name__ == '__main__':
         dataset=dataset,
     )
 
+    compute_psd = ComputeNoisePSD(
+        # PsdBasis.GAIN_PHASE,
+        PsdBasis.FREQ_DISS,
+        cut_time=2,
+        selection_indices='all',
+    )
+    psd_plotter = PlotPSD(
+        # PsdBasis.GAIN_PHASE,
+        PsdBasis.FREQ_DISS,
+        show=False,
+    )
     noise_removal = RemoveElectronicsNoise()
     lp_filter = LowPassFilter(filter_freq=lp_filter_freq, datasets=datasets)
     hp_filter = HighPassFilter(filter_freq=hp_filter_freq, datasets=datasets)
@@ -182,18 +193,20 @@ if __name__ == '__main__':
     )
 
     pipeline = Pipeline([
-        noise_removal,
-        hp_filter,
-        lp_filter,
-        clean_tod,
-        bin_tod_to_map,
-        plot_map_routine,
+        compute_psd,
+        psd_plotter,
+        # noise_removal,
+        # hp_filter,
+        # lp_filter,
+        # clean_tod,
+        # bin_tod_to_map,
+        # plot_map_routine,
         # bin_tod_to_video,
         # animate_video,
     ])
 
-    date = '20260820'  # For testing normal maps
-    setnum = 1005
+    # date = '20260820'  # For testing normal maps
+    # setnum = 1005
     # date = '20260710'  # For testing beammaps
     # setnum = 1006
     # date = '20260917'  # For testing video
@@ -201,8 +214,8 @@ if __name__ == '__main__':
     # date = '20261001'  # For testing normal maps
     # setnum = 1006
 
-    # date = '20260917'
-    # setnum = 1005
+    date = '20260917'
+    setnum = 1005
 
 
     app = QApplication()
