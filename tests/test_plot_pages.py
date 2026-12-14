@@ -4,12 +4,14 @@ import pickle
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pikepdf
 import pytest
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from rfsocinterface.analysis import beammap
 from rfsocinterface.analysis.beammap import PlotBeamMap, _GridPage, _TonePages
 from rfsocinterface.analysis.psd import PlotPSD, PsdBasis, _TonePsdPages
+from rfsocinterface.core.sweeps import LoSweepData
 
 N_TONES = 4
 
@@ -147,3 +149,51 @@ def test_show_psd(show, monkeypatch, tmp_path):
 
     assert shown == ([['On-Resonance Tones']] if show else [])
     assert not plt.get_fignums()
+
+
+def _sweep(n_tones):
+    freq = 400e6 + np.arange(n_tones)[:, np.newaxis] * 1e6 + np.linspace(0, 5e5, 50)
+    s21 = 1 - 0.5 * np.exp(-(((freq - freq[:, 25:26]) / 2e4) ** 2))
+    return LoSweepData(
+        np.zeros(n_tones), 400e6, np.stack([freq, s21]), np.ones(n_tones), 'tile'
+    )
+
+
+@pytest.mark.parametrize('n_workers', [1, 2])
+def test_new_resonance_pages(n_workers, tmp_path):
+    """There is one callback for each tone, and the last page isn't full."""
+    sweep = _sweep(n_tones=30)
+    f0 = sweep.freq[:, 25]
+    callbacks = []
+    savefile = tmp_path / 'new.pdf'
+    sweep.plot_new_resonances(
+        f0,
+        old_f0=f0 + 1e4,
+        nrows=2,
+        ncols=2,
+        savefile=savefile,
+        callback=lambda: callbacks.append(None),
+        n_workers=n_workers,
+    )
+    assert sweep.was_plotted()
+    assert len(callbacks) == sweep.n_tones
+    with pikepdf.open(savefile) as pdf:
+        assert len(pdf.pages) == 8
+
+
+def test_cancel_new_resonance_pages(tmp_path):
+    """Cancelling keeps the existing file."""
+    sweep = _sweep(n_tones=30)
+    savefile = tmp_path / 'new.pdf'
+    savefile.write_text('old')
+    sweep.plot_new_resonances(
+        sweep.freq[:, 25],
+        nrows=1,
+        ncols=1,
+        savefile=savefile,
+        callback=sweep.cancel_plot,
+        n_workers=2,
+    )
+    assert sweep.plotting_canceled()
+    assert not sweep.was_plotted()
+    assert savefile.read_text() == 'old'

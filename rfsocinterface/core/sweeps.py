@@ -5,9 +5,9 @@ from __future__ import annotations
 import datetime
 import logging
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from itertools import pairwise
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -25,7 +25,9 @@ from numpy.polynomial import Polynomial
 from scipy.optimize import curve_fit
 from scipy.signal import savgol_filter
 
+from rfsocinterface.core.parallel import save_pdf_pages, split_into_slices
 from rfsocinterface.core.params import RFSoCParameters
+from rfsocinterface.core.tasks import TaskCancelled
 from rfsocinterface.core.utils import (
     BAD_RESONANCE_COLOR,
     COLLIDED_RESONANCE_COLOR,
@@ -56,6 +58,9 @@ _logger = logging.getLogger(__name__)
 DEFAULT_NCOLS = 10
 POWER_SWEEP_FRACTIONAL_FREQ_SHIFT = 1e-5
 POWER_SWEEP_NOMINAL_NON_LINEAR_POWER_DB = 0
+
+# Number of pages with new resonances to make at a time in each process
+NEW_RESONANCE_PAGES_PER_GROUP = 2
 
 NEW_LO_SWEEP_FORMAT_DATE = '20260612'  # For backwards compatibility
 
@@ -531,6 +536,96 @@ class ResonatorData:
         if callback is not None:
             callback()
         return fit_f0, fit_qi, fit_qc
+
+
+@dataclass
+class _NewResonancePages:
+    """Pages with the new resonances near each tone, to draw in another process."""
+
+    freq: npt.NDArray  # N_tones x N_freq
+    s21: npt.NDArray  # N_tones x N_freq
+    first_tone: int
+    f0: npt.NDArray
+    old_f0: npt.NDArray | None
+    nrows: int
+    ncols: int
+
+    def draw(self) -> Iterator[Figure]:
+        """Yield the figure for each page."""
+        for page in split_into_slices(len(self.freq), self.nrows * self.ncols):
+            yield self._draw_page(page)
+
+    def _draw_page(self, page: slice) -> Figure:
+        """Draw the tones on one page."""
+        custom_lines = [
+            Line2D([0], [0], color='blue', linestyle='-'),
+            Line2D([0], [0], color='red', linestyle='-'),
+        ]
+        custom_labels = [r'$S_{21}$', 'New Resonances']
+        if self.old_f0 is not None:
+            custom_lines.append(Line2D([0], [0], color='green', linestyle='--'))
+            custom_labels.append('Old Resonances')
+
+        fig = Figure(figsize=(self.nrows * 4, self.ncols * 4))
+        axes = fig.subplots(self.nrows, self.ncols, squeeze=False).flatten()
+        for i, ax in zip(range(page.start, page.stop), axes, strict=False):
+            ax.set_title(f'Tone {self.first_tone + i + 1}')
+            this_freq = self.freq[i]
+            ax.plot(this_freq, self.s21[i], color='blue')
+            self._draw_resonances(ax, this_freq, self.f0, color='red', linestyle='-')
+            if self.old_f0 is not None:
+                self._draw_resonances(
+                    ax, this_freq, self.old_f0, color='green', linestyle='--'
+                )
+            ax.set_xlabel('Frequency (MHz)')
+            ax.set_ylabel(r'$|S_{21}|$')
+            ax.xaxis.set_major_formatter(mHz_axis_formatter)
+
+        fig.legend(
+            custom_lines,
+            custom_labels,
+            loc='lower center',
+            bbox_to_anchor=(0.5, 0.0),
+            bbox_transform=fig.transFigure,
+            ncol=len(custom_lines),
+        )
+        fig.tight_layout(rect=[0, 0.05, 1, 1])
+        # tight_layout leaves a placeholder that makes savefig draw everything twice
+        fig.set_layout_engine(None)
+        return fig
+
+    @staticmethod
+    def _draw_resonances(ax: plt.Axes, freq: npt.NDArray, f0: npt.NDArray, **kwargs):
+        """Draw a vertical line at each resonance within the range of frequencies."""
+        for resonance in f0[(freq.min() <= f0) & (f0 <= freq.max())]:
+            ax.axvline(resonance, **kwargs)
+
+
+class _SweepPlotContext:
+    """Lets `save_pdf_pages` use the callback and cancellation of a LoSweepData."""
+
+    def __init__(
+        self, data: LoSweepData, tones_per_group: int, callback: Callable | None
+    ):
+        self.data = data
+        self.tones_per_group = tones_per_group
+        self.callback = callback
+        self.n_tones_done = 0
+
+    def progress(self, value: int, **kwargs):
+        """Call the callback once for each tone that has been plotted."""
+        if self.callback is None:
+            return
+        # Groups can finish in any order, and the last one can be smaller
+        n_tones_done = min(value * self.tones_per_group, self.data.n_tones)
+        for _ in range(n_tones_done - self.n_tones_done):
+            self.callback()
+        self.n_tones_done = n_tones_done
+
+    def check_cancelled(self):
+        """Stop if plotting the sweep was cancelled."""
+        if self.data.plotting_canceled():
+            raise TaskCancelled
 
 
 class LoSweepData:
@@ -1033,61 +1128,54 @@ class LoSweepData:
         tile_name: str = 'blind_sweep',
         savefile: str | None = None,
         callback: Callable | None = None,
+        n_workers: int | None = None,
     ):
-        """Plot the new resonances and surrounding S21 in a PDF."""
+        """Plot the new resonances and surrounding S21 in a PDF.
+
+        If it is cancelled, then the PDF isn't saved and an existing one is kept.
+
+        Arguments:
+            f0 (npt.NDArray): The new resonance frequencies, in Hz.
+            old_f0 (npt.NDArray, optional): Previous resonance frequencies to compare
+                to, in Hz. Defaults to None.
+            nrows (int, optional): Number of rows of plots on each page. Defaults to 4.
+            ncols (int, optional): Number of columns of plots on each page. Defaults
+                to 3.
+            tile_name (str, optional): Name of the tile, used for the default filename.
+            savefile (str, optional): Where to save the PDF. Defaults to None, which
+                uses the name of the tile.
+            callback (Callable, optional): Function to call once for each tone that has
+                been plotted. Defaults to None.
+            n_workers (int, optional): The most processes to use. Each one uses a few
+                hundred MB of memory. Defaults to None, which uses up to 8.
+        """
         self.reset_stop_signals()
         if savefile is None:
             savefile = f'{tile_name}_new_tones.pdf'
-        with PdfPages(savefile) as pdf:
-            custom_lines = [
-                Line2D([0], [0], color='blue', linestyle='-'),
-                Line2D([0], [0], color='red', linestyle='-'),
-            ]
-            custom_labels = [r'$S_{21}$', 'New Resonances']
-            if old_f0 is not None:
-                custom_lines.append(Line2D([0], [0], color='green', linestyle='--'))
-                custom_labels.append('Old Resonances')
-            group_size = nrows * ncols
-            stop = self.n_tones
-            group_starts = np.arange(0, stop + group_size, group_size, dtype=int)
-            for start_idx, end_idx in pairwise(group_starts):
-                fig, axes = plt.subplots(nrows, ncols, figsize=(nrows * 4, ncols * 4))
-                for i, i_tone in enumerate(range(start_idx, min(end_idx, stop))):
-                    if self._plot_canceled:
-                        plt.close(fig)
-                        return
-                    ax = np.ravel(axes)[i]
-                    ax.set_title(f'Tone {i_tone + 1}')
-                    this_freq = self.freq[i_tone]
-                    ax.plot(this_freq, self.s21[i_tone], color='blue')
-                    this_f0 = f0[(this_freq.min() <= f0) & (f0 <= this_freq.max())]
-                    for resonance in this_f0:
-                        ax.axvline(resonance, linestyle='-', color='red')
-                    if old_f0 is not None:
-                        this_old_f0 = old_f0[
-                            (this_freq.min() <= old_f0) & (old_f0 <= this_freq.max())
-                        ]
-                        for resonance in this_old_f0:
-                            ax.axvline(resonance, linestyle='--', color='green')
-                    ax.set_xlabel('Frequency (MHz)')
-                    ax.set_ylabel(r'$|S_{21}|$')
-                    ax.xaxis.set_major_formatter(mHz_axis_formatter)
-                    ax.format_coord = mHz_coordinate_formatter
-                    if callback is not None:
-                        callback()
-                fig.legend(
-                    custom_lines,
-                    custom_labels,
-                    loc='lower center',
-                    bbox_to_anchor=(0.5, 0.0),
-                    bbox_transform=fig.transFigure,
-                    ncol=3 if old_f0 is not None else 2,
-                )
-                fig.tight_layout(rect=[0, 0.05, 1, 1])
-                pdf.savefig(fig)
-                # plt.show()
-                plt.close(fig)
-                # pdb.set_trace()
+        tones_per_group = nrows * ncols * NEW_RESONANCE_PAGES_PER_GROUP
+        groups = [
+            _NewResonancePages(
+                freq=self.freq[tones],
+                s21=self.s21[tones],
+                first_tone=tones.start,
+                f0=f0,
+                old_f0=old_f0,
+                nrows=nrows,
+                ncols=ncols,
+            )
+            for tones in split_into_slices(self.n_tones, tones_per_group)
+        ]
+        try:
+            save_pdf_pages(
+                savefile,
+                groups,
+                n_workers=n_workers,
+                context=_SweepPlotContext(self, tones_per_group, callback),
+                label='Plotting new resonances...',
+            )
+        except TaskCancelled:
+            _logger.debug('Canceled before finishing plotting new resonances.')
+            return
         self._plotted = True
 
     def generate_new_params_file(

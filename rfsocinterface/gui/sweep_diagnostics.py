@@ -952,6 +952,7 @@ class BlindSweepDialog(QDialog):
                 parent=self,
             )
             pd.setWindowTitle('Generating PDF')
+            pd.canceled.connect(self.data.cancel_plot)
             pd.setValue(0)
             pd.show()
             increment_progress = make_progress_dialog_incrementer(pd)
