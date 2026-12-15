@@ -602,13 +602,15 @@ class CutoffFilter(DataRoutine):
         filter_freq = self.params['filter_freq']
         btype = self.params['btype']
         for i_step, dset_name in enumerate(inputs):
+            msg = base_label + f'to {elide_text(dset_name)}'
+            _logger.info(msg)
             if context is not None:
                 # Update progress bar
                 context.progress(
                     i_step,
                     minimum=0,
                     maximum=n_steps,
-                    label=base_label + f'to {elide_text(dset_name)}',
+                    label=msg,
                 )
                 # Check if cancelled
                 context.check_cancelled()
@@ -888,16 +890,18 @@ class RemoveElectronicsNoise(DataRoutine):
         n_steps = ELECTRONICS_NOISE_REMOVAL_STEPS_PER_CHANNEL * pdata.n_chan
 
         for i_chan in range(pdata.n_chan):
+            msg = (
+                f'{self.name}: (Channel {i_chan + 1} / {pdata.n_chan}) '
+                'Filtering data...'
+            )
+            _logger.info(msg)
             if context is not None:
                 step += 1
                 context.progress(
                     step,
                     minimum=0,
                     maximum=n_steps,
-                    label=(
-                        f'{self.name}: (Channel {i_chan + 1} / {pdata.n_chan}) '
-                        'Filtering data...'
-                    ),
+                    label=msg,
                 )
                 context.check_cancelled()
             fs = pdata.get_fs(i_chan)
@@ -929,16 +933,18 @@ class RemoveElectronicsNoise(DataRoutine):
                 )
                 sosfiltfilt_in_chunks(filt_sos, data_gain_phase, data_lp)
 
+            msg = (
+                f'{self.name}: (Channel {i_chan + 1} / {pdata.n_chan}) '
+                'Computing templates...'
+            )
+            _logger.info(msg)
             if context is not None:
                 step += 1
                 context.progress(
                     step,
                     minimum=0,
                     maximum=n_steps,
-                    label=(
-                        f'{self.name}: (Channel {i_chan + 1} / {pdata.n_chan}) '
-                        'Computing templates...'
-                    ),
+                    label=msg,
                 )
                 context.check_cancelled()
             templates = _compute_templates(
@@ -947,16 +953,18 @@ class RemoveElectronicsNoise(DataRoutine):
             if temp_file is not None:
                 temp_file.close()
 
+            msg = (
+                f'{self.name}: (Channel {i_chan + 1} / {pdata.n_chan}) '
+                'Removing templates from filtered data...'
+            )
+            _logger.info(msg)
             if context is not None:
                 step += 1
                 context.progress(
                     step,
                     minimum=0,
                     maximum=n_steps,
-                    label=(
-                        f'{self.name}: (Channel {i_chan + 1} / {pdata.n_chan}) '
-                        'Removing templates from filtered data...'
-                    ),
+                    label=msg,
                 )
                 context.check_cancelled()
 
@@ -965,16 +973,18 @@ class RemoveElectronicsNoise(DataRoutine):
             eigenmodes.append(n_modes)
             _remove_templates(data_gain_phase, templates)
 
+            msg = (
+                f'{self.name}: (Channel {i_chan + 1} / {pdata.n_chan}) '
+                'Recomputing calibrated data...'
+            )
+            _logger.info(msg)
             if context is not None:
                 step += 1
                 context.progress(
                     step,
                     minimum=0,
                     maximum=n_steps,
-                    label=(
-                        f'{self.name}: (Channel {i_chan + 1} / {pdata.n_chan}) '
-                        'Recomputing calibrated data...'
-                    ),
+                    label=msg,
                 )
                 context.check_cancelled()
 
@@ -1046,16 +1056,18 @@ class CleanTOD(DataRoutine):
     ):
         n_steps = len(inputs)
         for i_chan, dset in enumerate(inputs):
+            msg = (
+                f'{self.name}: Cleaning data from channel '
+                f'{i_chan + 1} / {pdata.n_chan}...'
+            )
+            _logger.info(msg)
             if context is not None:
                 # Update progress bar
                 context.progress(
                     i_chan,
                     minimum=0,
                     maximum=n_steps,
-                    label=(
-                        f'{self.name}: Cleaning data from channel '
-                        f'{i_chan + 1} / {pdata.n_chan}...'
-                    ),
+                    label=msg,
                 )
                 # Check if cancelled
                 context.check_cancelled()

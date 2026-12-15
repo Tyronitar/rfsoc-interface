@@ -685,12 +685,14 @@ class BinTODIntoMap(DataRoutine):
         step = 0
         n_steps = BIN_TOD_INTO_MAP_N_STEPS
 
+        msg = f'{self.name}: Initializing datasets...'
+        _logger.info(msg)
         if context is not None:
             context.progress(
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(f'{self.name}: Initializing datasets...'),
+                label=msg,
             )
             context.check_cancelled()
 
@@ -743,16 +745,17 @@ class BinTODIntoMap(DataRoutine):
         chanmask = pdata.chanmask[:]
 
         # Compute NETD values
+        msg = f'{self.name}: Computing NETD values...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(f'{self.name}: Computing NETD values...'),
+                label=msg,
             )
             context.check_cancelled()
-        _logger.info(f'{self.name}: Computing netd...')
 
         hp_filter_freq = self.params['hp_filter_freq']
         lp_filter_freq = self.params['lp_filter_freq']
@@ -777,13 +780,15 @@ class BinTODIntoMap(DataRoutine):
                     netd[i_tone_absolute] = np.sqrt(np.median(this_psd[valid_freq]))
         _logger.info(f'{self.name}: Done computing netd')
 
+        msg = f'{self.name}: Determining tones to map...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(f'{self.name}: Determining tones to map...'),
+                label=msg,
             )
             context.check_cancelled()
 
@@ -820,14 +825,15 @@ class BinTODIntoMap(DataRoutine):
             # tones_to_map = tones_to_map[tones_to_map >= pdata.get_n_tones(0)]
 
         # Create map
-        _logger.info(f'{self.name}: Creating map...')
+        msg = f'{self.name}: Binning data into map pixels...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(f'{self.name}: Binning data into map pixels...'),
+                label=msg,
             )
             context.check_cancelled()
 
@@ -906,13 +912,15 @@ class BinTODIntoMap(DataRoutine):
 
         # Create kernel and convolve with map to get more accurate values for pixels
         # with few hits.
+        msg = f'{self.name}: Applying blur kernel...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(f'{self.name}: Applying blur kernel...'),
+                label=msg,
             )
             context.check_cancelled()
         r0 = self.params['r0']
@@ -927,13 +935,15 @@ class BinTODIntoMap(DataRoutine):
                         hits_map[i_chan, map_idx], kernel, mode='same'
                     )
 
+        msg = f'{self.name}: Creating averaged maps...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(f'{self.name}: Creating averaged maps...'),
+                label=msg,
             )
             context.check_cancelled()
         if not beam_map_mode:
@@ -1257,22 +1267,26 @@ class PlotMap(DataRoutine):
     def _run(
         self, pdata: ProcessedData, inputs: set[str], context: TaskContext | None = None
     ):
+        msg = f'{self.name}: Initializing datasets...'
+        _logger.info(msg)
         if context is not None:
             context.progress(
                 0,
                 minimum=0,
                 maximum=PLOT_MAP_N_STEPS,
-                label=(f'{self.name}: Initializing datasets...'),
+                label=msg,
             )
             context.check_cancelled()
         reset_arrays = self._intialize_arrays(pdata)
 
+        msg = f'{self.name}: Getting flagged maps...'
+        _logger.info(msg)
         if context is not None:
             context.progress(
                 1,
                 minimum=0,
                 maximum=PLOT_MAP_N_STEPS,
-                label=(f'{self.name}: Getting flagged maps...'),
+                label=msg,
             )
             context.check_cancelled()
         if reset_arrays:
@@ -1477,12 +1491,14 @@ class PlotMap(DataRoutine):
 
         # Optical Image
         step = 2
+        msg = f'{self.name}: Loading and aligning optical image...'
+        _logger.info(msg)
         if context is not None:
             context.progress(
                 step,
                 minimum=0,
                 maximum=PLOT_MAP_N_STEPS,
-                label=(f'{self.name}: Loading and aligning optical image...'),
+                label=msg,
             )
             context.check_cancelled()
         tel_start = pdata.get_initial_telescope_position()
@@ -1514,13 +1530,15 @@ class PlotMap(DataRoutine):
                 ylim = (max(map_za), min(map_za))
 
         # Create degraded optical image
+        msg = f'{self.name}: Degrading optical image...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=PLOT_MAP_N_STEPS,
-                label=(f'{self.name}: Degrading optical image...'),
+                label=msg,
             )
             context.check_cancelled()
         sigma = SKIPR_PSF_SIGMA / OPTCAM_DPIX
@@ -1570,13 +1588,15 @@ class PlotMap(DataRoutine):
         t0 = time.asctime(time.localtime(pdata.get_timestamp(0)[0] - 7500))
         vis = pdata.optical_visibility[()]
 
+        msg = f'{self.name}: Creating figure...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=PLOT_MAP_N_STEPS,
-                label=(f'{self.name}: Creating figure...'),
+                label=msg,
             )
             context.check_cancelled()
         # TODO: Make figure size change based on the size of the map
@@ -1653,13 +1673,15 @@ class PlotMap(DataRoutine):
         ax_degraded = axes['degraded']
 
         # Vertical polarization
+        msg = f'{self.name}: Plotting V-pol map...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=PLOT_MAP_N_STEPS,
-                label=(f'{self.name}: Plotting V-pol map...'),
+                label=msg,
             )
             context.check_cancelled()
         im = ax_vpol.imshow(
@@ -1679,13 +1701,15 @@ class PlotMap(DataRoutine):
         )
 
         # Horizontal polarization
+        msg = f'{self.name}: Plotting H-pol map...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=PLOT_MAP_N_STEPS,
-                label=(f'{self.name}: Plotting H-pol map...'),
+                label=msg,
             )
             context.check_cancelled()
         im = ax_hpol.imshow(
@@ -1705,13 +1729,15 @@ class PlotMap(DataRoutine):
         )
 
         # Total signal
+        msg = f'{self.name}: Plotting total signal map...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=PLOT_MAP_N_STEPS,
-                label=(f'{self.name}: Plotting total signal map...'),
+                label=msg,
             )
             context.check_cancelled()
         im = ax_total.imshow(
@@ -1731,13 +1757,15 @@ class PlotMap(DataRoutine):
         )
 
         # Optical image outline for mm maps
+        msg = f'{self.name}: Plotting optical image...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=PLOT_MAP_N_STEPS,
-                label=(f'{self.name}: Plotting optical image...'),
+                label=msg,
             )
             context.check_cancelled()
         show_optical_overlay = self.params['show_optical_overlay']
@@ -1790,13 +1818,15 @@ class PlotMap(DataRoutine):
             ax_optical.yaxis.set_tick_params(labelleft=True)
 
         # Blurred optical image
+        msg = f'{self.name}: Plotting degraded optical image...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=PLOT_MAP_N_STEPS,
-                label=(f'{self.name}: Plotting degraded optical image...'),
+                label=msg,
             )
             context.check_cancelled()
         im = ax_degraded.imshow(
@@ -2135,12 +2165,14 @@ class BinTODIntoVideo(DataRoutine):
         n_maps = N_POLARIZATION if not beam_map_mode else pdata.total_tones
 
         # Determine optical video dimenmsions before intiializing arryas
+        msg = f'{self.name}: Determining optical video dimensions...'
+        _logger.info(msg)
         if context is not None:
             context.progress(
                 step,
                 minimum=0,
                 maximum=BIN_TOD_INTO_VIDEO_STEPS,
-                label=(f'{self.name}: Determining optical video dimensions...'),
+                label=msg,
             )
             context.check_cancelled()
         tel_start_pos = pdata.get_initial_telescope_position()
@@ -2157,13 +2189,15 @@ class BinTODIntoVideo(DataRoutine):
             optical_image_shape = scaled_optical_image.shape
 
         # Load optical video
+        msg = f'{self.name}: Loading optical video...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=BIN_TOD_INTO_VIDEO_STEPS,
-                label=(f'{self.name}: Loading optical video...'),
+                label=msg,
             )
             context.check_cancelled()
         # The full optical video can be many GB once decoded, so it is never loaded
@@ -2186,13 +2220,15 @@ class BinTODIntoVideo(DataRoutine):
         elif 'optical_video' in pdata['global_data']:
             full_optical_video = pdata['global_data/optical_video']
 
+        msg = f'{self.name}: Initializing datasets...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=BIN_TOD_INTO_VIDEO_STEPS,
-                label=(f'{self.name}: Initializing datasets...'),
+                label=msg,
             )
             context.check_cancelled()
         n_blocks, blocks = self._initialize_map_arrays(
@@ -2234,16 +2270,17 @@ class BinTODIntoVideo(DataRoutine):
         chanmask = pdata.chanmask[:]
 
         # Compute NETD values
+        msg = f'{self.name}: Computing NETD values...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=BIN_TOD_INTO_VIDEO_STEPS,
-                label=(f'{self.name}: Computing NETD values...'),
+                label=msg,
             )
             context.check_cancelled()
-        _logger.info(f'{self.name}: Computing netd...')
         hp_filter_freq = self.params['hp_filter_freq']
         lp_filter_freq = self.params['lp_filter_freq']
         for i_chan in range(pdata.n_chan):
@@ -2271,13 +2308,15 @@ class BinTODIntoVideo(DataRoutine):
         _logger.info(f'{self.name}: Done computing netd')
 
         # Get rid of tones with bad weights
+        msg = f'{self.name}: Determining tones to map...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=BIN_TOD_INTO_VIDEO_STEPS,
-                label=(f'{self.name}: Determining tones to map...'),
+                label=msg,
             )
             context.check_cancelled()
         med_netd_cut_threshold = self.params['med_netd_cut_threshold']
@@ -2310,16 +2349,17 @@ class BinTODIntoVideo(DataRoutine):
             tones_to_map = np.argwhere(chanmask == ChanmaskValue.ON_RESONANCE).flatten()
 
         # Create map
+        msg = f'{self.name}: Binning data into map pixels...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=BIN_TOD_INTO_VIDEO_STEPS,
-                label=(f'{self.name}: Binning data into map pixels...'),
+                label=msg,
             )
             context.check_cancelled()
-        _logger.info(f'{self.name}: Creating map...')
         for n_loop, i_tone_absolute in enumerate(tones_to_map):
             if context is not None:
                 context.check_cancelled()
@@ -2399,13 +2439,15 @@ class BinTODIntoVideo(DataRoutine):
             )
 
         # Set the median value to 0 for each channel's sum map
+        msg = f'{self.name}: Normalizing data across frames...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=BIN_TOD_INTO_VIDEO_STEPS,
-                label=(f'{self.name}: Normalizing data across frames...'),
+                label=msg,
             )
             context.check_cancelled()
         # TODO: Inverse variance weighted median
@@ -2420,13 +2462,15 @@ class BinTODIntoVideo(DataRoutine):
 
         # Create kernel and convolve with map to get more accurate values for pixels
         # with few hits
+        msg = f'{self.name}: Applying blur kernel...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=BIN_TOD_INTO_VIDEO_STEPS,
-                label=(f'{self.name}: Applying blur kernel...'),
+                label=msg,
             )
             context.check_cancelled()
         r0 = self.params['r0']
@@ -2445,13 +2489,15 @@ class BinTODIntoVideo(DataRoutine):
                         )
 
         # Set pixels beyond bounds of the tiles to 0
+        msg = f'{self.name}: Zeroing out missed pixels...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=BIN_TOD_INTO_VIDEO_STEPS,
-                label=(f'{self.name}: Zeroing out missed pixels...'),
+                label=msg,
             )
             context.check_cancelled()
         bad_pixel_mask = pdata['video/bad_pixel_mask']
@@ -2492,13 +2538,15 @@ class BinTODIntoVideo(DataRoutine):
                 # hits_map[:, i_chan, :, outside_mask] = 0
                 sum_map[i_block, i_chan, :, outside_mask] = 0
 
+        msg = f'{self.name}: Creating averaged maps...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=BIN_TOD_INTO_VIDEO_STEPS,
-                label=(f'{self.name}: Creating averaged maps...'),
+                label=msg,
             )
             context.check_cancelled()
         pdata.set_chanmask(chanmask)
@@ -2524,13 +2572,15 @@ class BinTODIntoVideo(DataRoutine):
         _logger.info(f'{self.name}: Done creating maps.')
 
         # Optical Video processing
+        msg = f'{self.name}: Synchronizing mm and optical videos...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=BIN_TOD_INTO_VIDEO_STEPS,
-                label=(f'{self.name}: Synchronizing mm and optical videos...'),
+                label=msg,
             )
             context.check_cancelled()
         timestamp = pdata.get_timestamp(least_samples_chan)[:]
@@ -2733,12 +2783,14 @@ class AnimateVideo(DataRoutine):
         step = 0
 
         # Load the parameters
+        msg = f'{self.name}: Loading parameters and data...'
+        _logger.info(msg)
         if context is not None:
             context.progress(
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(f'{self.name}: Loading parameters and data...'),
+                label=msg,
             )
             context.check_cancelled()
         block_size_s = pdata['video'].attrs['block_size_s']
@@ -2795,13 +2847,15 @@ class AnimateVideo(DataRoutine):
                 )
 
         # Set values for non-covered pixels to NaN
+        msg = f'{self.name}: Setting bad pixel values to NaN...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(f'{self.name}: Setting bad pixel values to NaN...'),
+                label=msg,
             )
             context.check_cancelled()
         bad_pixel_mask = pdata['video/bad_pixel_mask'][:]
@@ -2828,13 +2882,15 @@ class AnimateVideo(DataRoutine):
         vis = pdata.optical_visibility[()]
 
         # Create degraded optical video
+        msg = f'{self.name}: Creating degraded optical video...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(f'{self.name}: Creating degraded optical video...'),
+                label=msg,
             )
             context.check_cancelled()
         _logger.info(f'{self.name}: Applying Gaussian blur to optical video...')
@@ -2859,13 +2915,15 @@ class AnimateVideo(DataRoutine):
         # vmax = 500
         # vmin = -500
 
+        msg = f'{self.name}: Creating figure...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(f'{self.name}: Creating figure...'),
+                label=msg,
             )
             context.check_cancelled()
         _logger.info(f'{self.name}: Initializing figure...')
@@ -3038,23 +3096,27 @@ class AnimateVideo(DataRoutine):
         ax_total.set_xlabel('Azimuth (degrees)')
         ax_degraded.set_xlabel('Azimuth (degrees)')
 
+        msg = f'{self.name}: Creating animation...'
+        _logger.info(msg)
         if context is not None:
             step += 1
             context.progress(
                 step,
                 minimum=0,
                 maximum=n_steps,
-                label=(f'{self.name}: Creating animation...'),
+                label=msg,
             )
             context.check_cancelled()
 
         def animation_func(i: int):
+            msg = f'{self.name}: Animating frame {i + 1} / {n_frames}...'
+            _logger.info(msg)
             if context is not None:
                 context.progress(
                     step + i,
                     minimum=0,
                     maximum=n_steps,
-                    label=(f'{self.name}: Animating frame {i + 1} / {n_frames}...'),
+                    label=msg,
                 )
                 context.check_cancelled()
             im_vpol.set_array(map_val[i, 0])
