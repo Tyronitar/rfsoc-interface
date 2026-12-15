@@ -217,7 +217,7 @@ def _power_sweep(n_tones):
 
 @pytest.mark.parametrize('n_workers', [1, 2])
 def test_readout_power_pages(n_workers, tmp_path):
-    """There is one callback for each plot, and the histogram is on the last page."""
+    """There is one callback for each plot, and the histogram is on the first page."""
     sweep = _power_sweep(n_tones=30)  # 24 on resonance
     callbacks = []
     savefile = tmp_path / 'powers.pdf'
@@ -231,7 +231,10 @@ def test_readout_power_pages(n_workers, tmp_path):
     assert sweep.was_plotted()
     assert len(callbacks) == sweep.n_plots
     with pikepdf.open(savefile) as pdf:
-        assert len(pdf.pages) == 6 + 1
+        assert len(pdf.pages) == 1 + 6
+        # The histogram is smaller than the pages of tones
+        sizes = [pdf.pages[i].MediaBox[2] for i in range(len(pdf.pages))]
+        assert sizes[0] < min(sizes[1:])
 
 
 def test_cancel_readout_power_pages(tmp_path):

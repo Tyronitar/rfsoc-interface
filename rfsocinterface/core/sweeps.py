@@ -1686,31 +1686,6 @@ class _ReadoutPowerPages:
         return fig
 
 
-@dataclass
-class _ReadoutPowerHistogram:
-    """The page with the distribution of optimal readout powers."""
-
-    power_level_non_linear: npt.NDArray
-    rfin: float
-    rfout: float
-
-    def draw(self) -> Iterator[Figure]:
-        """Yield the figure for the page."""
-        counts, bins = np.histogram(
-            self.power_level_non_linear, bins=60, range=(-10, 10)
-        )
-        fig = Figure()
-        ax = fig.add_subplot()
-        ax.set_title('Optimal Readout Power Distribution')
-        ax.set_xlabel(
-            f'Optimal Readout Power (dB relative to nominal RFIN/RFOUT of '
-            f'{self.rfin:.2f}/{self.rfout:.2f} dB)'
-        )
-        ax.set_ylabel('Frequency')
-        ax.stairs(counts, bins, fill=True)
-        yield fig
-
-
 class PowerSweepData(CompositeSweepData):
     """Class for storing the results of a PowerSweep."""
 
@@ -1974,7 +1949,8 @@ class PowerSweepData(CompositeSweepData):
     ):
         """Plot the optimal readout powers for each on-resonance tone.
 
-        If it is cancelled, then the PDF isn't saved and an existing one is kept.
+        The first page has the distribution of the optimal readout powers. If it is
+        cancelled, then the PDF isn't saved and an existing one is kept.
 
         Arguments:
             pdf_filename (str, optional): Where to save the PDF. Defaults to None, which
@@ -2002,7 +1978,7 @@ class PowerSweepData(CompositeSweepData):
 
         onres_ind = self.onres_ind
         tones_per_group = nrows * ncols * READOUT_POWER_PAGES_PER_GROUP
-        groups: list[_ReadoutPowerPages | _ReadoutPowerHistogram] = []
+        groups = []
         for group in split_into_slices(onres_ind.size, tones_per_group):
             tones = onres_ind[group]
             groups.append(
@@ -2018,16 +1994,17 @@ class PowerSweepData(CompositeSweepData):
                     ncols=ncols,
                 )
             )
-        groups.append(
-            _ReadoutPowerHistogram(self._power_level_non_linear, self.rfin, self.rfout)
-        )
+        histogram = self._plot_readout_power_histogram()
+        if callback is not None:
+            callback()
         try:
             save_pdf_pages(
                 pdf_filename,
                 groups,
+                summary=[histogram],
                 n_workers=n_workers,
                 context=_SweepPlotContext(
-                    self, self.n_plots, tones_per_group, callback
+                    self, onres_ind.size, tones_per_group, callback
                 ),
                 label='Plotting optimal readout powers...',
             )
@@ -2037,6 +2014,22 @@ class PowerSweepData(CompositeSweepData):
 
         _logger.debug('Finished plotting optimal readut powers.')
         self._plotted = True
+
+    def _plot_readout_power_histogram(self) -> Figure:
+        """Plot the distribution of optimal readout powers."""
+        counts, bins = np.histogram(
+            self._power_level_non_linear, bins=60, range=(-10, 10)
+        )
+        fig = Figure()
+        ax = fig.add_subplot()
+        ax.set_title('Optimal Readout Power Distribution')
+        ax.set_xlabel(
+            f'Optimal Readout Power (dB relative to nominal RFIN/RFOUT of '
+            f'{self.rfin:.2f}/{self.rfout:.2f} dB)'
+        )
+        ax.set_ylabel('Frequency')
+        ax.stairs(counts, bins, fill=True)
+        return fig
 
     def save_to_params_file(self, target_tile_name: str) -> RFSoCParameters:
         """Save the tone powers to a params file for the specified tile."""
