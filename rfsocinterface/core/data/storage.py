@@ -150,7 +150,6 @@ class DataStorage:
         self.filename = filename
         self.file = None
         self.mode = None
-        self._opened = False
         if open_file:
             self.open(mode=mode)
 
@@ -239,7 +238,6 @@ class DataStorage:
             mode = self.mode if self.mode is not None else 'r'
         self.file = h5py.File(self.filename, mode=mode)
         self.mode = mode
-        self._opened = True
 
     def close(self):
         """Close the file."""
@@ -261,17 +259,28 @@ class DataStorage:
         del self.file[key]
 
     def __getstate__(self):
-        """Close the file before pickling."""
-        self.close()
+        """Close the file, if it's open, before pickling.
+
+        The receiver reopens the file only if it was open here. An already closed file
+        stays closed.
+        """
+        was_open = self.is_open
+        if was_open:
+            self.close()
         state = self.__dict__.copy()
-        del state['file']
+        state['file'] = None
+        state['_reopen'] = was_open
         return state
 
     def __setstate__(self, state):
-        """Load the pickled state and reopen the file."""
+        """Load the pickled state and reopen the file if it was open when pickled."""
+        state = state.copy()
+        reopen = state.pop('_reopen')
         self.__dict__.update(state)
-        if self._opened:
-            self.open(self.mode)
+        if reopen:
+            # The file already exists, so reopening with a creation mode would either
+            # erase it ('w') or fail ('w-' and 'x')
+            self.open('a' if self.mode in {'w', 'w-', 'x'} else self.mode)
 
     def has(self, name: str, exact_match: bool = False) -> bool:
         """Whether an key is present in the file."""

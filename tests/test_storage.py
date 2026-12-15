@@ -1,5 +1,6 @@
 """Tests for storage classes."""
 
+import pickle
 from pathlib import Path
 
 import h5py
@@ -48,6 +49,44 @@ def test_load_accepts_positional_mode_for_date_and_setnum(tmp_path):
     assert storage.filename == Path(path)
     assert storage.mode == 'r'
     storage.close()
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize('mode', ['r', 'a', 'w'])
+def test_pickle_open_file_is_reopened(tmp_path, mode):
+    """Test that an open file is closed, then reopened with its data intact."""
+    path = tmp_path / 'example.h5'
+    if mode == 'r':
+        with h5py.File(path, 'w') as file:
+            file['x'] = [1, 2, 3]
+    storage = DummyStorage(path, mode=mode)
+    if mode != 'r':
+        storage.file['x'] = [1, 2, 3]
+
+    data = pickle.dumps(storage)
+    assert not storage.is_open
+
+    received = pickle.loads(data)
+    assert received.is_open
+    assert received.filename == path
+    assert list(received['x'][:]) == [1, 2, 3]
+    received.close()
+
+
+@pytest.mark.smoke
+def test_pickle_closed_file_stays_closed(tmp_path):
+    """Test that a file closed before pickling is not reopened by the receiver."""
+    storage = DummyStorage(tmp_path / 'example.h5', mode='a')
+    storage.file['x'] = [1, 2, 3]
+    storage.close()
+
+    received = pickle.loads(pickle.dumps(storage))
+    assert not received.is_open
+
+    # It can still be opened by hand
+    received.open()
+    assert list(received['x'][:]) == [1, 2, 3]
+    received.close()
 
 
 # ruff: enable[ARG004, D102]
