@@ -2,12 +2,14 @@
 
 import logging
 import typing
+import warnings
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import ClassVar
 
 import numpy as np
 import numpy.typing as npt
+import tqdm
 from matplotlib import rcParams
 from matplotlib.axes import Axes
 from matplotlib.colorbar import Colorbar
@@ -214,10 +216,18 @@ class AnalyzeBeamMap(DataRoutine):
         max_radius = self.params['max_radius']
 
         n_tones = pdata.onres_ind.size
-        _logger.info(f'{self.name}: Analyzing beam map...')
-        for i, i_res in enumerate(pdata.onres_ind):
-            if i == n_tones // 2:
-                _logger.info(f'{self.name}: Halfway done analyzing beam map...')
+
+        label = f'{self.name}: Analyzing on-resonance beams...'
+        _logger.info(label)
+        pbar = tqdm.tqdm(pdata.onres_ind, desc=label)
+        for i, i_res in enumerate(pbar):
+            if context is not None:
+                context.progress(
+                    i,
+                    minimum=0,
+                    maximum=n_tones,
+                    label=label,
+                )
             this_map = map_val[i_res]
             # Pixels that weren't observed, such as the rows left empty when the pixels
             # are smaller than the scan spacing, are NaN. These have no measurement, so
@@ -302,7 +312,9 @@ class AnalyzeBeamMap(DataRoutine):
             amplitude[i_res] = popt[0]
             fwhm_az[i_res] = np.abs(popt[3])
             fwhm_za[i_res] = np.abs(popt[4])
-            snr[i_res] = popt[0] / np.sqrt(pcov[0, 0])
+            with warnings.catch_warnings():
+                warnings.filterwarnings('ignore', r'^divide by zero')
+                snr[i_res] = popt[0] / np.sqrt(pcov[0, 0])
             chisq[i_res] = np.sum(
                 (
                     (
@@ -443,8 +455,10 @@ class _TonePages:
         pages: dict[bool, _TonePage] = {}
         for i, map_val in enumerate(self.maps):
             # data = np.flip(np.transpose(map_val[::-1]), 1)
-            data = map_val - np.nanmedian(map_val)
-            data /= np.nanmax(data)
+            with warnings.catch_warnings():
+                warnings.filterwarnings('ignore', r'^All-NaN slice encountered')
+                data = map_val - np.nanmedian(map_val)
+                data /= np.nanmax(data)
             # data = 10 * np.log10(np.abs(data))
 
             # Only leave room for the stats box if there is one
@@ -663,13 +677,15 @@ class PlotBeamMap(DataRoutine):
                 )
             )
 
+        label = f'{self.name}: Plotting beam maps...'
+        _logger.info(label)
         save_pdf_pages(
             savefile,
             groups,
             summary=[self._plot_beam_centers(az_center, za_center, amplitude, extent)],
             n_workers=self.params['n_workers'],
             context=context,
-            label=f'{self.name}: Plotting beam maps...',
+            label=label,
         )
         return RoutineResult()
 
