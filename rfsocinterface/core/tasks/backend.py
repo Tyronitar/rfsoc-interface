@@ -13,7 +13,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from multiprocessing.connection import Connection
-from threading import Event, Thread
+from multiprocessing.reduction import ForkingPickler
+from threading import Event, Lock, Thread
 from time import monotonic
 from typing import Protocol
 from uuid import UUID
@@ -30,6 +31,12 @@ from rfsocinterface.core.tasks.task import (
     TaskCancelled,
     TaskEvent,
     TerminalEvent,
+)
+from rfsocinterface.core.tasks.worker_logging import (
+    LogEmitted,
+    forward_logs,
+    get_log_levels,
+    handle_forwarded_record,
 )
 
 _logger = logging.getLogger(__name__)
@@ -183,11 +190,24 @@ def execute_task(
 
 
 def multiprocessing_worker_entry(
-    task: Task, cancel_event: mp.Event, event_conn: Connection
+    task: Task,
+    cancel_event: mp.Event,
+    event_conn: Connection,
+    log_levels: dict[str, int],
 ) -> None:
     """Entry point for a worker to execute a task from a MultiprocessingBackend."""
+    send_lock = Lock()
+
+    def send_event(event: TaskEvent) -> None:
+        # Any thread can log, but only one can use the connection at a time. Pickling
+        # can run code that logs, so finish it first or that would wait for this lock.
+        data = ForkingPickler.dumps(event)
+        with send_lock:
+            event_conn.send_bytes(data)
+
     try:
-        execute_task(task, event_conn.send, cancel_event.is_set)
+        with forward_logs(task.id, send_event, log_levels):
+            execute_task(task, send_event, cancel_event.is_set)
     finally:
         event_conn.close()
 
@@ -197,7 +217,10 @@ def receive_worker_events(
     conn: Connection,
     updates: queue.Queue[ReceiverUpdate],
 ) -> None:
-    """Receive and deserialize events from one worker."""
+    """Receive and deserialize events from one worker.
+
+    Log records are handled here right away, instead of waiting for the next poll.
+    """
     try:
         while True:
             event = conn.recv()
@@ -210,6 +233,9 @@ def receive_worker_events(
                     f'Event task ID mismatch: expected {task_id}, received '
                     f'{event.task_id}.',
                 )
+            if isinstance(event, LogEmitted):
+                handle_forwarded_record(event.record)
+                continue
             updates.put(
                 ReceiverUpdate(
                     task_id=task_id,
@@ -257,7 +283,7 @@ class MultiprocessingBackend:
 
         process = self.context.Process(
             target=multiprocessing_worker_entry,
-            args=(task, cancel_event, send_conn),
+            args=(task, cancel_event, send_conn, get_log_levels()),
             name=task.name,
         )
 

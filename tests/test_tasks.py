@@ -1020,3 +1020,96 @@ def test_event_from_wrong_task():
     assert update.status == ReceiverStatus.ERROR
     assert update.error.startswith('ValueError: Event task ID mismatch')
     assert str(event.task_id) in update.error
+
+
+WORKER_LOGGER = 'rfsocinterface.worker_test'
+
+
+class LogsWhenPickled:
+    """Result that logs while it is being sent to the main process."""
+
+    def __getstate__(self):  # noqa: D105
+        logging.getLogger(WORKER_LOGGER).info('Pickling')
+        return {'value': 1}
+
+
+def logging_task():
+    """Task that logs in different ways."""
+    logger = logging.getLogger(WORKER_LOGGER)
+    logger.debug('Not sent')
+    logger.info('Unpicklable argument: %s', threading.Lock())
+    try:
+        raise ValueError('expected')
+    except ValueError:
+        logger.exception('Caught')
+    return LogsWhenPickled()
+
+
+def logging_threads_task(n_threads: int, n_messages: int, context: TaskContext):
+    """Task that logs from several threads while it reports its progress."""
+
+    def log(i_thread):
+        for i in range(n_messages):
+            logging.getLogger(WORKER_LOGGER).info(f'{i_thread}-{i}')
+
+    threads = [threading.Thread(target=log, args=(i,)) for i in range(n_threads)]
+    for thread in threads:
+        thread.start()
+    for i in range(n_messages):
+        context.progress(i, minimum=0, maximum=n_messages)
+    for thread in threads:
+        thread.join()
+
+
+def log_and_crash_task():
+    """Task that logs right before its worker dies."""
+    logging.getLogger(WORKER_LOGGER).warning('Last words')
+    os._exit(17)
+
+
+def _worker_messages(caplog):
+    return [r.getMessage() for r in caplog.records if r.name == WORKER_LOGGER]
+
+
+@pytest.mark.integration
+def test_worker_logs(qtbot, manager, caplog):
+    """Records are handled once, at the levels that are set in the main process."""
+    caplog.set_level(logging.INFO, logger='rfsocinterface')
+    task = Task(target=logging_task)
+    manager.submit(task)
+    record = wait_for_task(qtbot, manager, task.id, timeout=5000)
+    assert record.status == TaskStatus.SUCCEEDED
+
+    messages = _worker_messages(caplog)
+    if isinstance(manager.backend, MultiprocessingBackend):
+        assert messages.pop() == 'Pickling'
+        assert 'ValueError: expected' in messages[1]
+    assert len(messages) == 2
+    assert messages[0].startswith('Unpicklable argument: <unlocked')
+    assert messages[1].startswith('Caught')
+
+
+@pytest.mark.integration
+def test_worker_logs_from_threads(qtbot, manager, caplog):
+    """Records and events from different threads don't get mixed up."""
+    caplog.set_level(logging.INFO, logger='rfsocinterface')
+    task = Task(target=logging_threads_task, args=(4, 200), with_context=True)
+    manager.submit(task)
+    record = wait_for_task(qtbot, manager, task.id, timeout=10000)
+    assert record.status == TaskStatus.SUCCEEDED
+    assert record.progress.value == 199
+    expected = {f'{i}-{j}' for i in range(4) for j in range(200)}
+    messages = _worker_messages(caplog)
+    assert len(messages) == len(expected)
+    assert set(messages) == expected
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('manager', [('multiprocessing')], indirect=['manager'])
+def test_worker_logs_before_crash(qtbot, manager, caplog):
+    """The last messages of a worker that crashes are kept."""
+    task = Task(target=log_and_crash_task)
+    manager.submit(task)
+    record = wait_for_task(qtbot, manager, task.id)
+    assert record.status == TaskStatus.FAILED
+    assert _worker_messages(caplog) == ['Last words']
