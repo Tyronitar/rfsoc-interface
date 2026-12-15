@@ -161,12 +161,19 @@ class CheckFocus(DataRoutine):
         amplitudes = []
         fwhms = []
         good_resonators = []
+        label = f'{self.name}: Analyzing selected resonators...'
+        _logger.info(label)
+        step = -1
+        n_steps = len(resonators)
         with PdfPages(f'peaks_{pdata.file_stub}.pdf') as pdf:
             for i_chan in range(pdata.n_chan):
                 tile_name = pdata.get_tile_name(i_chan)
                 for i_tone_relative in relative_tone_indices[i_chan]:
+                    if context is not None:
+                        step += 1
+                        context.progress(step, minimum=0, maximum=n_steps, label=label)
+                        context.check_cancelled()
                     i_res_abs = pdata.get_absolute_tone_index(i_chan, i_tone_relative)
-                    _logger.info(f'{self.name}: Analyzing resonator {i_res_abs}...')
                     data = all_data[i_chan][i_tone_relative]
                     telescope_pos = tel_pos[i_chan][i_tone_relative]
 

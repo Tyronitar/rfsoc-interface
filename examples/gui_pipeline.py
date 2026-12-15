@@ -52,6 +52,20 @@ from rfsocinterface.core.tasks import (
 )
 from rfsocinterface.gui.widgets import TaskProgressWidget
 
+
+def same_za_tones(tile_name: str, center_tone: int) -> list[int]:
+    """Return the tones on a tile at the same ZA and polarization as center_tone.
+
+    The indices are relative to the tile. They equal the absolute tone indices only
+    when the dataset contains this tile alone (or it is the first channel).
+    """
+    params = RFSoCParameters.from_tile_name(tile_name)
+    delta_y = params.detector_delta_y[:]
+    pol = params.detector_pol[:]
+    same_za = np.abs(delta_y - delta_y[center_tone]) < 0.05
+    same_pol = pol == pol[center_tone]
+    return np.flatnonzero(same_za & same_pol).tolist()
+
 class Window(QWidget):
     def __init__(self):
         super().__init__()
@@ -135,9 +149,13 @@ if __name__ == '__main__':
     dataset = 'data_freq'
     datasets = ['.*/data_freq_diss']
 
+    focus_tile='Device_aSi1_Channel2_telescope_275mK_20260804'
+    focus_tone = 245
+    same_za = same_za_tones(focus_tile, focus_tone)
+
     check_focus = CheckFocus(
         'az',
-        [170],
+        same_za,
         dataset=dataset,
     )
 
@@ -196,12 +214,13 @@ if __name__ == '__main__':
     plot_beammap = PlotBeamMap()
 
     pipeline = Pipeline([
-        compute_psd,
-        psd_plotter,
+        # compute_psd,
+        # psd_plotter,
         # noise_removal,
-        # hp_filter,
-        # lp_filter,
-        # clean_tod,
+        hp_filter,
+        lp_filter,
+        clean_tod,
+        check_focus,
         # bin_tod_to_map,
         # plot_map_routine,
         # bin_tod_to_video,
@@ -219,8 +238,11 @@ if __name__ == '__main__':
     # date = '20261001'  # For testing normal maps
     # setnum = 1006
 
-    date = '20260917'
-    setnum = 1005
+    # date = '20260917'
+    # setnum = 1005
+
+    date = '20261120'
+    setnum = 1009
 
 
     app = QApplication()
