@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import matplotlib as mpl
-
-mpl.use('QtAgg')
-
 import contextlib
 import logging
 import re

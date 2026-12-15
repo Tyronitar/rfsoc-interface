@@ -2,9 +2,6 @@
 
 from collections.abc import Iterable
 
-import matplotlib as mpl
-
-mpl.use('QtAgg')
 import matplotlib.pyplot as plt
 from matplotlib.artist import Artist
 from matplotlib.backend_bases import DrawEvent
