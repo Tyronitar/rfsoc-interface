@@ -1,4 +1,4 @@
-"""Tests for the pages that PlotPSD and PlotBeamMap draw in other processes."""
+"""Tests for the pages that the analysis routines draw in other processes."""
 
 import pickle
 
@@ -8,10 +8,12 @@ import pikepdf
 import pytest
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 
-from rfsocinterface.analysis import beammap, psd
+from rfsocinterface.analysis import beammap, peak, psd
 from rfsocinterface.analysis.beammap import PlotBeamMap, _GridPage, _TonePages
+from rfsocinterface.analysis.peak import CheckFocus
 from rfsocinterface.analysis.psd import PlotPSD, PsdBasis, _TonePsdPages
 from rfsocinterface.core.sweeps import LoSweepData, PowerSweepData
+from rfsocinterface.core.tasks import TaskCancelled
 from rfsocinterface.core.utils import ChanmaskValue
 
 N_TONES = 4
@@ -230,6 +232,153 @@ def test_show_iq_psd(show, monkeypatch, tmp_path):
     assert shown == ([['I', 'Q', 'Average']] if show else [])
     assert bool(made) == show
     assert not plt.get_fignums()
+
+
+class _FakeFocusData(dict):
+    """The parts of ProcessedData that CheckFocus uses, with a scan out and back."""
+
+    total_tones = N_TONES
+    n_chan = 1
+    file_stub = 'data'
+    detector_pol = np.arange(N_TONES) % 2 + 1
+
+    def __init__(self, folder):
+        super().__init__()
+        self.folder = folder
+        self.timestamp = np.arange(4000) / 100
+        self.az = 7 - 2 * np.abs(self.timestamp / 20 - 1)
+        noise = np.random.default_rng(0).normal(0, 0.003, (N_TONES, self.az.size))
+        self.data = 0.3 * np.exp(-0.5 * ((self.az - 6) / 0.05) ** 2) + noise
+
+    def has(self, *_args, **_kwargs):
+        return 'focus/fwhms' in self
+
+    def __delitem__(self, name):
+        for key in [key for key in self if key.startswith(name)]:
+            super().__delitem__(key)
+
+    def create_group(self, _name):
+        return self
+
+    def create_dataset(self, name, shape, dtype):
+        self[f'focus/{name}'] = np.zeros(shape, dtype)
+
+    def split_to_relative_tone_indices(self, tones):
+        return [list(tones)]
+
+    def get_data_mK(self, _i_chan):
+        return self.data
+
+    def get_detector_az(self, _i_chan):
+        return np.tile(self.az, (N_TONES, 1))
+
+    def get_timestamp(self, _i_chan):
+        return self.timestamp
+
+    def get_tile_name(self, i_chan):
+        return f'Tile {i_chan}'
+
+    def get_absolute_tone_index(self, _i_chan, i_tone):
+        return i_tone
+
+
+@pytest.mark.parametrize('n_workers', [1, 2])
+def test_check_focus_pages(n_workers, monkeypatch, tmp_path):
+    """There is a page for each tone and histogram, and the progress is steady."""
+    monkeypatch.setattr(peak, 'TONES_PER_GROUP', 2)
+    plt.close('all')
+    pdata = _FakeFocusData(tmp_path)
+    context = _FakeContext()
+    routine = CheckFocus('az', range(N_TONES), n_workers=n_workers)
+    routine._run(pdata, [], context=context)  # noqa: SLF001
+
+    # Two steps for fitting, and two for the groups of tones
+    assert context.steps == [(i, 0, 4) for i in (0, 0.5, 1, 1.5, 3, 4)]
+    with pikepdf.open(tmp_path / 'data_focus_check.pdf') as pdf:
+        # The histograms are first, and have another size than the pages of tones
+        widths = [float(page.MediaBox[2]) for page in pdf.pages]
+        assert len(widths) == 4 + N_TONES
+        assert max(widths[:4]) < min(widths[4:])
+    assert pdata['focus/good_resonators'].all()
+    np.testing.assert_allclose(pdata['focus/amplitudes'], 0.3, rtol=0.05)
+    assert not plt.get_fignums()
+
+
+def test_check_focus_savefile(tmp_path):
+    """The PDF is only saved to the given path."""
+    savefile = tmp_path / 'mine.pdf'
+    routine = CheckFocus('az', [0], savefile=savefile, n_workers=1)
+    routine._run(_FakeFocusData(tmp_path), [])  # noqa: SLF001
+    assert list(tmp_path.iterdir()) == [savefile]
+
+
+def test_cancel_check_focus(monkeypatch, tmp_path):
+    """Cancelling while plotting keeps the existing file and saves no results."""
+
+    class CancelWhenPlotting(_FakeContext):
+        def check_cancelled(self):
+            if len(self.steps) > N_TONES:
+                raise TaskCancelled
+
+    monkeypatch.setattr(peak, 'TONES_PER_GROUP', 1)
+    savefile = tmp_path / 'data_focus_check.pdf'
+    savefile.write_text('old')
+    pdata = _FakeFocusData(tmp_path)
+    routine = CheckFocus('az', range(N_TONES), n_workers=1)
+    with pytest.raises(TaskCancelled):
+        routine._run(pdata, [], context=CancelWhenPlotting())  # noqa: SLF001
+    assert savefile.read_text() == 'old'
+    assert not pdata['focus/good_resonators'].any()
+
+
+@pytest.mark.parametrize('overwrite', [True, False])
+def test_repeat_check_focus(overwrite, tmp_path):
+    """Existing results are either replaced or left alone, and the PDF is updated."""
+    pdata = _FakeFocusData(tmp_path)
+    pdata.create_dataset('fwhms', N_TONES, float)
+    pdata.create_dataset('amplitudes', N_TONES, float)
+    pdata.create_dataset('good_resonators', N_TONES, np.uint8)
+    pdata['focus/amplitudes'][:] = -1
+    # Only some of the tones, so that old values of the others would be noticed
+    routine = CheckFocus('az', [0, 1], overwrite=overwrite, n_workers=1)
+    result = routine._run(pdata, [])  # noqa: SLF001
+
+    amplitudes = pdata['focus/amplitudes']
+    if overwrite:
+        np.testing.assert_allclose(amplitudes, [0.3, 0.3, 0, 0], rtol=0.05)
+        assert result.modified
+    else:
+        np.testing.assert_array_equal(amplitudes, -1)
+        assert not result.modified
+    assert not result.created
+    assert (tmp_path / 'data_focus_check.pdf').exists()
+
+
+def test_check_focus_skips_channels(tmp_path):
+    """Each tone uses the data of its own channel if others have no tones."""
+
+    class ThreeChannels(_FakeFocusData):
+        n_chan = 3
+        total_tones = 3 * N_TONES
+        detector_pol = np.ones(3 * N_TONES, dtype=int)
+
+        def split_to_relative_tone_indices(self, tones):
+            return [
+                [t - i * N_TONES for t in tones if t // N_TONES == i] for i in range(3)
+            ]
+
+        def get_absolute_tone_index(self, i_chan, i_tone):
+            return i_chan * N_TONES + i_tone
+
+        def get_data_mK(self, i_chan):
+            return self.data * (i_chan + 1)
+
+    pdata = ThreeChannels(tmp_path)
+    tones = [N_TONES, 2 * N_TONES + 1]  # None in the first channel
+    CheckFocus('az', tones, n_workers=1)._run(pdata, [])  # noqa: SLF001
+    amplitudes = pdata['focus/amplitudes']
+    np.testing.assert_allclose(amplitudes[tones], [0.6, 0.9], rtol=0.05)
+    assert pdata['focus/good_resonators'].sum() == 2
 
 
 def _sweep(n_tones):

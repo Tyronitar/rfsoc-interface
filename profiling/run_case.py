@@ -364,9 +364,6 @@ def main(argv: list[str] | None = None) -> int:
         sampler.start()
     runner = StageRunner(result, sampler, use_context=not args.no_context)
 
-    # CheckFocus writes its pdf to the working directory
-    os.chdir(outdir)
-
     t_start = time.perf_counter()
     exit_code = 0
     pdata = None

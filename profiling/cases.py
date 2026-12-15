@@ -128,8 +128,7 @@ def build_routines(
     """Build the list of routines to run for a case.
 
     All plot output is written to `outdir` so that existing figures next to the data
-    are left alone. (CheckFocus always writes to the working directory, so the runner
-    changes into `outdir` before running it.)
+    are left alone.
     """
     dataset = dataset or case.dataset
     filter_datasets = [FILTER_REGEX[dataset]]
@@ -208,6 +207,7 @@ def build_routines(
                     same_za_tones(case.focus_tile, case.focus_center_tone),
                     dataset=dataset,
                     overwrite=True,
+                    savefile=outdir / 'focus.pdf',
                 ),
             ]
     raise ValueError(f'Unknown case kind {case.kind!r}')
