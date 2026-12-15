@@ -2,13 +2,18 @@
 
 import logging
 import typing
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from typing import ClassVar
 
 import numpy as np
 import numpy.typing as npt
-import tqdm
-from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib import rcParams
+from matplotlib.axes import Axes
+from matplotlib.colorbar import Colorbar
 from matplotlib.figure import Figure
+from matplotlib.image import AxesImage
+from matplotlib.lines import Line2D
 from matplotlib.offsetbox import AnchoredText
 from matplotlib.patches import Rectangle
 from mpl_toolkits.axes_grid1 import make_axes_locatable
@@ -24,6 +29,7 @@ from rfsocinterface.core.data import (
     get_extent,
     register_routine,
 )
+from rfsocinterface.core.parallel import PageGroup, save_pdf_pages, split_into_slices
 from rfsocinterface.core.tasks import TaskContext
 from rfsocinterface.core.utils import (
     BAD_RESONANCE_COLOR,
@@ -320,12 +326,193 @@ class AnalyzeBeamMap(DataRoutine):
         return RoutineResult(created={'input': self.produces})
 
 
+# Right margin and space between the panels on the pages for individual tones. These are
+# the most that tight_layout needed for a sample of tones from 7 beam maps taken in
+# October and November 2026.
+_TONE_PAGE_RIGHT = 0.919
+_TONE_PAGE_WSPACE = 0.2
+# Number of those pages to make at a time in each process
+_TONES_PER_GROUP = 25
+
+
+@dataclass
+class _TonePage:
+    """The parts of the page for an individual tone that change between tones."""
+
+    fig: Figure
+    ax: Axes
+    ax_zoom: Axes
+    im: AxesImage
+    im_zoom: AxesImage
+    colorbar: Colorbar
+    center: Line2D
+    stats: AnchoredText | None = None
+
+    def set_data(self, data: npt.NDArray):
+        """Replace the map and update the color scale."""
+        self.im.set_data(data)
+        self.im_zoom.set_data(data)
+        self.im.autoscale()  # The norm is shared by both images and the colorbar
+        self.draw_colorbar_as_vectors()
+
+    def draw_colorbar_as_vectors(self):
+        """Stop the colorbar from being rasterized.
+
+        Matplotlib rasterizes colorbars by default, every time that they are updated.
+        In a PDF, that renders a full-page raster buffer and stores a cropped *view* of
+        it, which keeps the whole buffer (~24 MB at 300 dpi) alive until the PdfPages is
+        closed. Over hundreds of pages this exhausts memory, so draw the colorbar as
+        vectors instead (it's only a few hundred quads).
+        """
+        self.colorbar.solids.set_rasterized(False)
+
+
+# The classes below hold everything that another process needs to draw some of the pages
+
+
+@dataclass
+class _GridPage:
+    """A page with the maps of many tones."""
+
+    routine: 'PlotBeamMap'
+    maps: npt.NDArray  # N_tones x N_za x N_az
+    extent: tuple[float, float, float, float]
+    chanmask: npt.NDArray
+
+    def draw(self) -> Iterator[Figure]:
+        """Yield the figure for the page."""
+        fig = self.routine._new_figure()  # noqa: SLF001
+        axes = fig.subplots(
+            self.routine.params['nrows'], self.routine.params['ncols'], squeeze=False
+        ).flatten()
+        for ax in axes:
+            ax.set_axis_off()
+        for ax, data, chanmask in zip(axes, self.maps, self.chanmask, strict=False):
+            ax.imshow(
+                data,
+                extent=self.extent,
+                aspect='equal',
+                cmap='jet',
+                interpolation='bilinear',
+            )
+
+            # Draw a rectangle around the subplot indicating off-resonance / bad tones
+            if chanmask != 1:
+                line_color = (
+                    OFF_RESONANCE_COLOR if chanmask == 0 else BAD_RESONANCE_COLOR
+                )
+                auto_axis = ax.axis()
+                rec = Rectangle(
+                    (auto_axis[0], auto_axis[2]),
+                    auto_axis[1] - auto_axis[0],
+                    auto_axis[3] - auto_axis[2],
+                    fill=False,
+                    lw=2,
+                    edgecolor=line_color,
+                )
+                rec = ax.add_patch(rec)
+                rec.set_clip_on(False)
+        yield fig
+
+
+@dataclass
+class _TonePages:
+    """Pages with the map of one tone each."""
+
+    routine: 'PlotBeamMap'
+    maps: npt.NDArray  # N_tones x N_za x N_az
+    map_az: npt.NDArray
+    map_za: npt.NDArray
+    extent: tuple[float, float, float, float]
+    dpix: float
+    units: str
+    has_stats: npt.NDArray
+    titles: Sequence[str]
+    facecolors: Sequence[str | None]
+    az_center: npt.NDArray
+    za_center: npt.NDArray
+    amplitude: npt.NDArray
+    snr: npt.NDArray
+    chisq: npt.NDArray
+    fwhm_az: npt.NDArray
+    fwhm_za: npt.NDArray
+
+    def draw(self) -> Iterator[Figure]:
+        """Yield the figure for each tone."""
+        # Making a figure is slow, so reuse them and only replace their contents
+        pages: dict[bool, _TonePage] = {}
+        for i, map_val in enumerate(self.maps):
+            # data = np.flip(np.transpose(map_val[::-1]), 1)
+            data = map_val - np.nanmedian(map_val)
+            data /= np.nanmax(data)
+            # data = 10 * np.log10(np.abs(data))
+
+            # Only leave room for the stats box if there is one
+            show_stats = bool(self.has_stats[i])
+            page = pages.get(show_stats)
+            is_new_page = page is None
+            if is_new_page:
+                page = self.routine._new_tone_page(data, self.extent, self.units)  # noqa: SLF001
+                pages[show_stats] = page
+            else:
+                page.set_data(data)
+            fig = page.fig
+
+            # Center of bright source (full map only, so it doesn't hide the beam)
+            page.center.set_data([self.az_center[i]], [self.za_center[i]])
+
+            # Zoom in around the beam
+            x_lim, y_lim = self.routine._zoom_limits(  # noqa: SLF001
+                data,
+                self.map_az,
+                self.map_za,
+                self.extent,
+                self.dpix,
+                self.az_center[i],
+                self.za_center[i],
+                self.fwhm_az[i],
+                self.fwhm_za[i],
+            )
+            page.ax_zoom.set_xlim(*x_lim)
+            page.ax_zoom.set_ylim(*y_lim)
+
+            # Stats
+            if show_stats:
+                if page.stats is not None:
+                    page.stats.remove()
+                page.stats = self.routine._add_stats_text(  # noqa: SLF001
+                    fig,
+                    self.extent,
+                    self.amplitude[i],
+                    self.chisq[i],
+                    self.snr[i],
+                    self.fwhm_az[i],
+                    self.fwhm_za[i],
+                    self.az_center[i],
+                    self.za_center[i],
+                )
+
+            # Indicate in plot title and face color if off-resonance / bad tone
+            facecolor = self.facecolors[i]
+            fig.set_facecolor(
+                rcParams['figure.facecolor'] if facecolor is None else facecolor
+            )
+            fig.suptitle(self.titles[i])
+
+            if is_new_page:
+                self.routine._set_tone_page_layout(  # noqa: SLF001
+                    page, bottom=0.14 if show_stats else 0
+                )
+
+            yield fig
+
+
 @register_routine
 class PlotBeamMap(DataRoutine):
     """Plot a beam map, post-analysis."""
 
     name = 'PlotBeamMap'
-    version = '2.2.0'
+    version = '2.3.0'
 
     requires: ClassVar[set[str]] = {
         '/map',
@@ -352,6 +539,7 @@ class PlotBeamMap(DataRoutine):
         save_dir: str = DEFAULT_DATA_DIRECTORY,
         dpi: float = 100,
         zoom_half_width: float | None = None,
+        n_workers: int | None = None,
     ):
         """Initialize the PlotBeamMap routine.
 
@@ -375,6 +563,8 @@ class PlotBeamMap(DataRoutine):
                 region shown next to each individual beam map. If `None`, uses 1.5x
                 the larger fitted FWHM, falling back to 10% of the map size if the
                 fit failed. Defaults to `None`.
+            n_workers (int, optional): The most processes to use for plotting. Each one
+                uses a few hundred MB of memory. Defaults to `None`, which uses up to 8.
         """
         super().__init__(
             high_snr_percentile=high_snr_percentile,
@@ -385,6 +575,7 @@ class PlotBeamMap(DataRoutine):
             save_dir=save_dir,
             dpi=dpi,
             zoom_half_width=zoom_half_width,
+            n_workers=n_workers,
         )
 
     @typing.override
@@ -429,194 +620,57 @@ class PlotBeamMap(DataRoutine):
             else pdata.onres_ind
         )
 
-        # Initialize PDF
         savefile = self.params['savefile']
         if savefile is None:
             savefile = get_beammap_pdf_template(
                 pdata.date, pdata.setnum, data_dir=self.params['save_dir']
             )
-        pdf = PdfPages(savefile)
 
-        nrows = self.params['nrows']
-        ncols = self.params['ncols']
-        page_size = nrows * ncols
+        if old_format:
+            map_val = np.transpose(map_val, (0, 2, 1))
 
-        # Make scatter plot of beam centers
-        self._plot_beam_centers(
-            pdf,
-            az_center,
-            za_center,
-            amplitude,
-            extent,
-        )
-
-        # Create the big group plots
-        _logger.info(f'{self.name}: Creating grid pages...')
-        fig = self._new_figure()
-        axes = fig.subplots(nrows, ncols)
-        for ax in axes.flatten():
-            ax.set_axis_off()
-        i_subplot = 1
-        for i_loop, i_tone_absolute in enumerate(tones_to_plot):
-            if i_loop == tones_to_plot.size // 2:
-                _logger.info(f'{self.name}: Halfway done creating grid pages...')
-            ax = axes.flatten()[i_subplot - 1]
-            plot_data = map_val[i_tone_absolute]
-            if old_format:
-                plot_data = np.transpose(plot_data)
-            ax.imshow(
-                plot_data,
-                extent=extent,
-                aspect='equal',
-                cmap='jet',
-                interpolation='bilinear',
+        # The big group plots, and then individual plots for each tone
+        page_size = self.params['nrows'] * self.params['ncols']
+        groups: list[PageGroup] = []
+        for group in split_into_slices(tones_to_plot.size, page_size):
+            tones = tones_to_plot[group]
+            groups.append(_GridPage(self, map_val[tones], extent, chanmask[tones]))
+        for group in split_into_slices(tones_to_plot.size, _TONES_PER_GROUP):
+            tones = tones_to_plot[group]
+            titles, facecolors = zip(
+                *(self._tone_title(pdata, i, detector_f[i]) for i in tones),
+                strict=True,
             )
-
-            # Draw a rectangle around the subplot indicating off-resonance / bad tones
-            if chanmask[i_tone_absolute] != 1:
-                line_color = (
-                    OFF_RESONANCE_COLOR
-                    if chanmask[i_tone_absolute] == 0
-                    else BAD_RESONANCE_COLOR
-                )
-                auto_axis = ax.axis()
-                rec = Rectangle(
-                    (auto_axis[0], auto_axis[2]),
-                    auto_axis[1] - auto_axis[0],
-                    auto_axis[3] - auto_axis[2],
-                    fill=False,
-                    lw=2,
-                    edgecolor=line_color,
-                )
-                rec = ax.add_patch(rec)
-                rec.set_clip_on(False)
-
-            if i_subplot == page_size:
-                pdf.savefig(fig)
-                fig = self._new_figure()
-                axes = fig.subplots(nrows, ncols)
-                for ax in axes.flatten():
-                    ax.set_axis_off()
-                i_subplot = 0
-            i_subplot += 1
-
-        if i_subplot > 1:
-            pdf.savefig(fig)
-
-        # Create individul plots for each tone
-        _logger.info(f'{self.name}: Creating individual resonance plots...')
-        for i_loop, i_tone_absolute in tqdm.tqdm(enumerate(tones_to_plot)):
-            if i_loop == tones_to_plot.size // 2:
-                _logger.info(f'{self.name}: Halfway done creating individual plots...')
-
-            fig = self._new_figure(figsize=(12, 5.5))
-            ax, ax_zoom = fig.subplots(1, 2)
-
-            # data_to_plot = np.flip(np.transpose(map_val[i_tone_absolute][::-1]), 1)
-            data_to_plot = map_val[i_tone_absolute]
-            if old_format:
-                data_to_plot = np.transpose(data_to_plot)
-            data_to_plot -= np.nanmedian(data_to_plot)
-            data_to_plot /= np.nanmax(data_to_plot)
-            # data_to_plot = 10 * np.log10(np.abs(data_to_plot))
-
-            imshow_kwargs = {
-                'extent': extent,
-                'aspect': 'equal',
-                'cmap': 'jet',
-                # Embed the raw map pixels in the PDF instead of an image resampled
-                # to the figure dpi. This keeps each image small regardless of dpi
-                # (the PdfPages backend holds every image in memory until it is
-                # closed) and keeps pixels sharp when zooming in on the PDF.
-                'interpolation': 'none',
-            }
-
-            # All map data
-            im = ax.imshow(data_to_plot, **imshow_kwargs)
-
-            # Zoomed-in map data (same color scale so the colorbar applies to both)
-            ax_zoom.imshow(data_to_plot, norm=im.norm, **imshow_kwargs)
-
-            # Color bar (shared, to the right of the zoomed panel)
-            divider = make_axes_locatable(ax_zoom)
-            cax = divider.append_axes('right', size='5%', pad=0.05)
-            cb = fig.colorbar(im, cax=cax)
-            cb.set_label(f'Normalized signal ({units})', rotation=270, labelpad=15)
-            # Matplotlib rasterizes colorbars by default. In a PDF, that renders a
-            # full-page raster buffer and stores a cropped *view* of it, which keeps
-            # the whole buffer (~24 MB at 300 dpi) alive until the PdfPages is
-            # closed. Over hundreds of pages this exhausts memory, so draw the
-            # colorbar as vectors instead (it's only a few hundred quads).
-            cb.solids.set_rasterized(False)
-
-            # Center of bright source (full map only, so it doesn't hide the beam)
-            ax.plot(
-                az_center[i_tone_absolute],
-                za_center[i_tone_absolute],
-                marker='+',
-                color='white',
-                markersize=10,
-                mew=2,
-            )
-
-            # Zoom in around the beam
-            x_lim, y_lim = self._zoom_limits(
-                data_to_plot,
-                map_az,
-                map_za,
-                extent,
-                dpix,
-                az_center[i_tone_absolute],
-                za_center[i_tone_absolute],
-                fwhm_az[i_tone_absolute],
-                fwhm_za[i_tone_absolute],
-            )
-            ax_zoom.set_xlim(*x_lim)
-            ax_zoom.set_ylim(*y_lim)
-
-            # Stats
-            show_stats = chanmask[i_tone_absolute] != 0
-            if show_stats:
-                self._add_stats_text(
-                    fig,
+            groups.append(
+                _TonePages(
+                    self,
+                    map_val[tones],
+                    map_az,
+                    map_za,
                     extent,
-                    amplitude[i_tone_absolute],
-                    chisq[i_tone_absolute],
-                    snr[i_tone_absolute],
-                    fwhm_az[i_tone_absolute],
-                    fwhm_za[i_tone_absolute],
-                    az_center[i_tone_absolute],
-                    za_center[i_tone_absolute],
+                    dpix=dpix,
+                    units=units,
+                    has_stats=chanmask[tones] != 0,
+                    titles=titles,
+                    facecolors=facecolors,
+                    az_center=az_center[tones],
+                    za_center=za_center[tones],
+                    amplitude=amplitude[tones],
+                    snr=snr[tones],
+                    chisq=chisq[tones],
+                    fwhm_az=fwhm_az[tones],
+                    fwhm_za=fwhm_za[tones],
                 )
-
-            # Indicate in plot title and face color if off-resonance / bad tone
-            title, facecolor = self._tone_title(
-                pdata, i_tone_absolute, detector_f[i_tone_absolute]
             )
-            if facecolor is not None:
-                fig.set_facecolor(facecolor)
 
-            for a in (ax, ax_zoom):
-                a.set_xlabel('X Position (deg)')
-                a.set_ylabel('Y Position (deg)')
-            ax.set_xlim(extent[0], extent[1])
-            ax.set_ylim(extent[2], extent[3])
-            ax.set_title('Full map')
-            ax_zoom.set_title('Beam (zoomed)')
-            fig.suptitle(title)
-
-            # Leave room at the bottom for the stats box
-            fig.tight_layout(rect=(0, 0.14 if show_stats else 0, 1, 1))
-
-            # Outline the zoomed region on the full map. The connector lines are
-            # hidden since they cross the zoomed panel's tick labels.
-            indicator = ax.indicate_inset_zoom(ax_zoom, edgecolor='white', alpha=0.9)
-            for connector in indicator.connectors:
-                connector.set_visible(False)
-
-            pdf.savefig(fig)
-
-        pdf.close()
+        save_pdf_pages(
+            savefile,
+            groups,
+            summary=[self._plot_beam_centers(az_center, za_center, amplitude, extent)],
+            n_workers=self.params['n_workers'],
+            context=context,
+            label=f'{self.name}: Plotting beam maps...',
+        )
         return RoutineResult()
 
     def _new_figure(self, **kwargs) -> Figure:
@@ -630,6 +684,76 @@ class PlotBeamMap(DataRoutine):
         """
         return Figure(dpi=self.params['dpi'], **kwargs)
 
+    def _new_tone_page(
+        self,
+        data: npt.NDArray,
+        extent: tuple[float, float, float, float],
+        units: str,
+    ) -> _TonePage:
+        """Create the page for an individual tone, without a layout."""
+        fig = self._new_figure(figsize=(12, 5.5))
+        ax, ax_zoom = fig.subplots(1, 2)
+
+        imshow_kwargs = {
+            'extent': extent,
+            'aspect': 'equal',
+            'cmap': 'jet',
+            # Embed the raw map pixels in the PDF instead of an image resampled
+            # to the figure dpi. This keeps each image small regardless of dpi
+            # (the PdfPages backend holds every image in memory until it is
+            # closed) and keeps pixels sharp when zooming in on the PDF.
+            'interpolation': 'none',
+        }
+
+        # All map data
+        im = ax.imshow(data, **imshow_kwargs)
+
+        # Zoomed-in map data (same color scale so the colorbar applies to both)
+        im_zoom = ax_zoom.imshow(data, norm=im.norm, **imshow_kwargs)
+
+        # Color bar (shared, to the right of the zoomed panel)
+        divider = make_axes_locatable(ax_zoom)
+        cax = divider.append_axes('right', size='5%', pad=0.05)
+        colorbar = fig.colorbar(im, cax=cax)
+        colorbar.set_label(f'Normalized signal ({units})', rotation=270, labelpad=15)
+        (center,) = ax.plot(
+            [], [], marker='+', color='white', markersize=10, markeredgewidth=2
+        )
+
+        for a in (ax, ax_zoom):
+            a.set_xlabel('X Position (deg)')
+            a.set_ylabel('Y Position (deg)')
+        ax.set_xlim(extent[0], extent[1])
+        ax.set_ylim(extent[2], extent[3])
+        ax.set_title('Full map')
+        ax_zoom.set_title('Beam (zoomed)')
+
+        page = _TonePage(fig, ax, ax_zoom, im, im_zoom, colorbar, center)
+        page.draw_colorbar_as_vectors()
+        return page
+
+    @staticmethod
+    def _set_tone_page_layout(page: _TonePage, bottom: float):
+        """Set the margins of a page, leaving the fraction `bottom` of it empty."""
+        page.fig.tight_layout(rect=(0, bottom, 1, 1))
+        # tight_layout leaves a placeholder that makes savefig draw everything twice
+        page.fig.set_layout_engine(None)
+        # The layout is reused for every tone, but the widths of the tick labels of the
+        # zoomed panel and the colorbar vary. Leave enough room for the widest ones.
+        margins = page.fig.subplotpars
+        page.fig.subplots_adjust(
+            right=min(margins.right, _TONE_PAGE_RIGHT),
+            wspace=max(margins.wspace, _TONE_PAGE_WSPACE),
+        )
+
+        # Outline the zoomed region on the full map. The connector lines are
+        # hidden since they cross the zoomed panel's tick labels.
+        indicator = page.ax.indicate_inset_zoom(
+            page.ax_zoom, edgecolor='white', alpha=0.9
+        )
+        for connector in indicator.connectors:
+            connector.set_visible(False)
+
     @staticmethod
     def _add_stats_text(
         fig: Figure,
@@ -641,7 +765,7 @@ class PlotBeamMap(DataRoutine):
         fwhm_za: float,
         az_center: float,
         za_center: float,
-    ):
+    ) -> AnchoredText:
         """Add a box with the beam fit statistics to the bottom of the figure.
 
         Values from failed fits (NaN, or absurd values like 1e285) are shown as
@@ -657,7 +781,7 @@ class PlotBeamMap(DataRoutine):
         center_ok = PlotBeamMap._center_in_map(extent, az_center, za_center)
         bbox_pad = 0.3
         t = AnchoredText(
-            f'Amplitude = {fmt(amplitude * 1e5, "2f")}    '
+            f'Amplitude = {fmt(amplitude * 1e5, ".2f")}    '
             f'chisq = {fmt(chisq, ".3f", chisq >= 0)}    '
             f'snr = {fmt(snr, ".3f")}\n'
             f'fwhm_az = {fmt(fwhm_az, ".2f")}    '
@@ -677,6 +801,7 @@ class PlotBeamMap(DataRoutine):
         # t.patch.set_alpha(0.25)
         # t.patch.set_color('black')
         fig.add_artist(t)
+        return t
 
     @staticmethod
     def _tone_title(
@@ -778,12 +903,11 @@ class PlotBeamMap(DataRoutine):
 
     def _plot_beam_centers(
         self,
-        pdf: PdfPages,
         az_center: npt.NDArray,
         za_center: npt.NDArray,
         amplitude: npt.NDArray,
         extent: tuple[float, float, float, float],
-    ):
+    ) -> Figure:
         """Create a scatter plot of the beam cetners for each resonator."""
         high_snr_percentile = self.params['high_snr_percentile']
 
@@ -801,7 +925,7 @@ class PlotBeamMap(DataRoutine):
         ax.set_ylim(extent[2], extent[3])
         ax.set_xlabel('X Position (deg)')
         ax.set_ylabel('Y Position (deg)')
-        pdf.savefig(fig)
+        return fig
 
 
 def combine_polarized_beammaps(

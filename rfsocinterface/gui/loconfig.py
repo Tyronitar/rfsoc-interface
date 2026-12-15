@@ -493,7 +493,7 @@ class LoConfigWidget(MainWidget, Ui_LOConfigWidget):
             # _logger.info('LO Sweep Canceled')
             return False
 
-        pd.close()
+        pd.finish()
 
         if not blind_sweep and high_res_sweep:
             return True  # No fitting or plotting for highres sweep
@@ -620,7 +620,7 @@ class LoConfigWidget(MainWidget, Ui_LOConfigWidget):
             # _logger.info('LO Sweep Canceled')
             return False
 
-        pd.close()
+        pd.finish()
 
         # Save over sweeps now that fitting is completed
         for sweep in sweeps:
@@ -714,7 +714,7 @@ class LoConfigWidget(MainWidget, Ui_LOConfigWidget):
             # TODO: Handle cancel (i.e. destroy the plots and the dialogs)
             # _logger.info('LO Sweep Plotting Canceled')
             return False
-        pd.close()
+        pd.finish()
 
         for dw, fig in zip(dialogs, figs, strict=False):
             dw.set_figure(fig)
@@ -815,7 +815,7 @@ class LoConfigWidget(MainWidget, Ui_LOConfigWidget):
             # TODO: Handle cancel (i.e. destroy the plots and the dialogs)
             # _logger.info('Blind Sweep Plotting Canceled')
             return False
-        pd.close()
+        pd.finish()
 
         for dw in dialogs:
             dw.show()
@@ -897,7 +897,7 @@ class LoConfigWidget(MainWidget, Ui_LOConfigWidget):
             # _logger.info('Power Sweep Canceled')
             return False
 
-        pd.close()
+        pd.finish()
 
         if not self.fit_power_sweeps(sweeps):
             return False
@@ -993,7 +993,7 @@ class LoConfigWidget(MainWidget, Ui_LOConfigWidget):
             # _logger.info('Power Sweep Canceled')
             return False
 
-        pd.close()
+        pd.finish()
 
         # Save over sweeps now that fitting is completed
         for sweep in sweeps:
@@ -1069,7 +1069,7 @@ class LoConfigWidget(MainWidget, Ui_LOConfigWidget):
             _logger.debug('Power Sweep plotting Canceled')
             return False
 
-        pd.close()
+        pd.finish()
 
         for dialog in dialogs:
             dialog.try_load_pdf()

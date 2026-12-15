@@ -809,7 +809,7 @@ class TelescopeMotorController:
                 f.create_dataset('az_pps', data=position_data[3::7])
                 f.create_dataset('za_pps', data=position_data[4::7])
                 f.create_dataset('za_pps_latch', data=position_data[5::7])
-                msk = position_data[6::7].astype(bool)
+                msk = np.array(position_data[6::7], dtype=bool)
                 f.create_dataset('map_signal_mask', data=msk, dtype=bool)
                 f.create_dataset('optical_visibility', data=['****'])
                 f.attrs['params'] = json.dumps(

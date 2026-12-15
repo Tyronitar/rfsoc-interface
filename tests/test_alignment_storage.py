@@ -10,6 +10,7 @@ import pytest
 from rfsocinterface.core.data.storage import DataStorage, store_telescope_alignment
 from rfsocinterface.core.data.utils import (
     align_telescope_positions,
+    get_parked_position,
     summarize_alignment,
 )
 from rfsocinterface.core.utils import DEFAULT_DATA_DIRECTORY
@@ -127,3 +128,39 @@ def test_older_files_return_none(tmp_path):
     storage.get_channel_group(0).attrs['n_missed_packets'] = np.int64(7)
     assert storage.get_n_missed_packets(0) == 7
     storage.close()
+
+
+def test_parked_position():
+    """Only a telescope that didn't move has a parked position."""
+    parked = np.array([np.nan, 5.0, 5.001, 5.0, np.nan])
+    moving = np.array([np.nan, 5.0, 5.1, 5.2, np.nan])
+    assert get_parked_position(parked, parked + 85) == pytest.approx((5.0, 90.0))
+    assert get_parked_position(moving, parked) is None
+    assert get_parked_position(parked, moving) is None
+    assert get_parked_position(np.full(3, np.nan), parked) is None
+    assert get_parked_position([], []) is None
+
+
+@pytest.mark.parametrize('za_name', ['initial_za', 'initial_ze'])
+def test_initial_telescope_position(tmp_path, za_name):
+    """The saved position is preferred, then the position of a parked telescope."""
+    storage = _storage_with_channel(tmp_path / 'data.h5')
+    global_data = storage.file.create_group('global_data')
+    global_data.attrs['telescope_params'] = '{}'
+    assert storage.get_initial_telescope_position() is None  # No positions at all
+
+    tod = storage.get_channel_group(0).create_group('time_ordered_data')
+    tod['telescope_az'] = np.array([np.nan, 5.0, 5.0])
+    tod['telescope_za'] = np.array([np.nan, 90.0, 90.0])
+    assert storage.get_initial_telescope_position() == (5.0, 90.0)
+
+    tod['telescope_az'][2] = 6.0  # The telescope moved
+    assert storage.get_initial_telescope_position() is None
+
+    params = {'initial_az': 1.0, za_name: 2.0}
+    global_data.attrs['telescope_params'] = json.dumps(params)
+    storage.close()
+    for mode in ('r', 'a', 'r'):  # Opening with 'a' saves the position in the file
+        storage = Storage(str(tmp_path / 'data.h5'), mode=mode)
+        assert tuple(storage.get_initial_telescope_position()) == (1.0, 2.0)
+        storage.close()

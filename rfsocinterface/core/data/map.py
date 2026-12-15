@@ -17,6 +17,7 @@ from matplotlib.colors import ListedColormap
 from matplotlib.figure import Figure
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from packaging.version import Version
+from PIL import Image
 from scipy import signal
 from scipy.ndimage import gaussian_filter as apply_gaussian_blur
 from scipy.spatial import Delaunay
@@ -53,6 +54,7 @@ from rfsocinterface.core.utils import (
     ensure_path,
     gaussian_filter,
     iter_mp4_frames_ffmpeg,
+    save_image_animation,
 )
 
 _logger = logging.getLogger(__name__)
@@ -271,11 +273,13 @@ def get_scaled_optical_image(
         optcam_offset_za_deg (float, optional): Optical image offset from telescope
             position in zenith angle, in optical image degrees. Defaults to
             `OPTCAM_OFFSET_ZA_DEG`.
-        optcam_offset_az_pix (float, optional): Optical image offset from telescope
-            position in azimuth, in optical image pixels. Defaults to
+        optcam_offset_az_pix (float, optional): Position of the center of the map
+            relative to the center of the optical image in azimuth, in optical image
+            pixels. Only used if `telescope_start_position` is `None`. Defaults to
             `OPTCAM_OFFSET_AZ_PIX`.
-        optcam_offset_za_pix (float, optional): Optical image offset from telescope
-            position in zentih angle, in optical image pixels. Defaults to
+        optcam_offset_za_pix (float, optional): Position of the center of the map
+            relative to the center of the optical image in zenith angle, in optical
+            image pixels. Only used if `telescope_start_position` is `None`. Defaults to
             `OPTCAM_OFFSET_ZA_PIX`.
         optcam_height_pixels (int, optional): The height of the optical image in pixels.
             Defaults to `OPTCAM_HEIGHT_PIXELS`.
@@ -332,13 +336,46 @@ def get_scaled_optical_image(
     padding[0] = za_padding
     padding[1] = az_padding
     im = np.pad(optical_image, padding)
+    # Padding the start of an axis shifts the whole image, so shift both ends of the
+    # range to match
     fixed_az_range = slice(
-        max(0, az_range.start), max(az_range.stop, az_range.stop + az_padding[1])
+        az_range.start + az_padding[0], az_range.stop + az_padding[0]
     )
     fixed_za_range = slice(
-        max(0, za_range.start), max(za_range.stop, za_range.stop + za_padding[1])
+        za_range.start + za_padding[0], za_range.stop + za_padding[0]
     )
     return im[fixed_za_range, fixed_az_range]
+
+
+def shrink_video(
+    video: h5py.Dataset | npt.NDArray, max_height: float, max_width: float
+) -> npt.NDArray:
+    """Shrink a video's frames to fit within a maximum size, keeping their shape.
+
+    Frames are read one at a time, so the full-size video is never held in memory.
+    Frames that already fit are not enlarged.
+
+    Arguments:
+        video (h5py.Dataset | npt.NDArray): The video, with shape (n_frames, height,
+            width, n_colors).
+        max_height (float): The maximum height of the new frames, in pixels.
+        max_width (float): The maximum width of the new frames, in pixels.
+
+    Returns:
+        (npt.NDArray): The video with shape (n_frames, new_height, new_width, n_colors).
+    """
+    n_frames, height, width, n_colors = video.shape
+    new_height = min(height, max(1, int(np.ceil(max_height))))
+    new_width = min(width, max(1, int(np.ceil(max_width))))
+    if (new_height, new_width) == (height, width):
+        return video[:]
+    shrunk = np.empty((n_frames, new_height, new_width, n_colors), dtype=video.dtype)
+    for i_frame in range(n_frames):
+        # BOX averages over the input pixels, which avoids aliasing
+        shrunk[i_frame] = Image.fromarray(video[i_frame]).resize(
+            (new_width, new_height), Image.Resampling.BOX
+        )
+    return shrunk
 
 
 def get_extent(
@@ -1078,7 +1115,7 @@ class PlotMap(DataRoutine):
     """
 
     name = 'PlotMap'
-    version = '3.2.0'
+    version = '3.2.1'
 
     requires: ClassVar[set] = {
         '/map',
@@ -1869,7 +1906,7 @@ class BinTODIntoVideo(DataRoutine):
     """
 
     name = 'BinTODIntoVideo'
-    version = '3.2.1'
+    version = '3.2.2'
     progress_weight = 3.0
 
     produces: ClassVar[set] = {
@@ -2424,14 +2461,16 @@ class BinTODIntoVideo(DataRoutine):
                     context.check_cancelled()
                 # Find map pixels outside of the convex hull of the tile's detector
                 # positions
-                block = np.arange(blocks[i_block], block_end)
+                # Use the in-memory positions. The datasets are chunked by detector, so
+                # reading one block from the file decompresses the whole dataset.
+                block = slice(blocks[i_block], block_end)
                 onres_ind = pdata.get_onres_ind(i_chan)
-                az_centers = np.nanmedian(
-                    pdata.get_detector_az(i_chan)[:, block], axis=1
-                )[onres_ind]
-                za_centers = np.nanmedian(
-                    pdata.get_detector_za(i_chan)[:, block], axis=1
-                )[onres_ind]
+                az_centers = np.nanmedian(detector_az[i_chan][:, block], axis=1)[
+                    onres_ind
+                ]
+                za_centers = np.nanmedian(detector_za[i_chan][:, block], axis=1)[
+                    onres_ind
+                ]
                 centers = np.stack((za_centers, az_centers), axis=1)
 
                 triangluation = Delaunay(centers)
@@ -2565,6 +2604,7 @@ class BinTODIntoVideo(DataRoutine):
 
 
 ANIMATE_VIDEO_BASE_N_STEPS = 4
+ANIMATE_VIDEO_FIGSIZE = (12, 8)  # Inches, (width, height)
 
 
 @register_routine
@@ -2576,7 +2616,7 @@ class AnimateVideo(DataRoutine):
     """
 
     name = 'AnimateVideo'
-    version = '2.1.0'
+    version = '2.2.0'
     progress_weight = 4.0
 
     requires: ClassVar[set] = {
@@ -2597,7 +2637,7 @@ class AnimateVideo(DataRoutine):
         max_abs_threshold: float = 0.75,
         vmin: float | tuple[float, float, float] | None = None,
         vmax: float | tuple[float, float, float] | None = None,
-        dpi: float = 300,
+        dpi: float = 120,
         repeat_delay_ms: float = 2000,
         show_tile_bounds: bool = True,
         savefile: Path | None = None,
@@ -2617,7 +2657,7 @@ class AnimateVideo(DataRoutine):
                 will auto scale based on `max_abs_threshold` and matplotlib's default
                 behavior. Defaults to `None`.
             dpi (float, optional): The saved figure's resolution in dots per inch.
-                Defaults to 300.
+                Defaults to 120.
             repeat_delay_ms (float, optional): The delay between repeats of the
                 animation in milliseconds. Defaults to 2000 ms.
             show_tile_bounds (bool, optional): Whehter to show the tile bounds overlayed
@@ -2664,7 +2704,27 @@ class AnimateVideo(DataRoutine):
         res = self._animate(pdata, context=context)
         return RoutineResult(value=res)
 
-    def _animate(  # noqa: PLR0915
+    def _get_optical_panel_size(
+        self, extent: tuple[float, float, float, float]
+    ) -> tuple[float, float]:
+        """Return the (height, width) the optical video is drawn at, in pixels.
+
+        Each optical panel spans two of the six rows and one of the two columns of the
+        figure, and fills as much of that as it can while keeping an equal aspect ratio.
+        """
+        dpi = max(self.params['dpi'], mpl.rcParams['figure.dpi'])
+        fig_width, fig_height = ANIMATE_VIDEO_FIGSIZE
+        left, right, bottom, top, wspace = (
+            mpl.rcParams[f'figure.subplot.{name}']
+            for name in ('left', 'right', 'bottom', 'top', 'wspace')
+        )
+        max_height = dpi * fig_height * (top - bottom) / 3
+        max_width = dpi * fig_width * (right - left) / (2 + wspace)
+        az_min, az_max, za_max, za_min = extent
+        scale = min(max_height / (za_max - za_min), max_width / (az_max - az_min))
+        return scale * (za_max - za_min), scale * (az_max - az_min)
+
+    def _animate(  # noqa: PLR0912, PLR0915
         self, pdata: ProcessedData, context: TaskContext | None = None
     ) -> tuple[Figure, FuncAnimation] | None:
         """Animate the video."""
@@ -2701,7 +2761,6 @@ class AnimateVideo(DataRoutine):
         map_val = pdata['video/map_val'][:]
         total_map = pdata['video/total_map'][:]
         extent = get_extent(map_az, map_za, dpix)
-        optical_video = pdata['video/cropped_optical_video'][:]
 
         # Determine the plot range
         max_abs_threshold = self.params['max_abs_threshold']
@@ -2729,7 +2788,7 @@ class AnimateVideo(DataRoutine):
                     raise ValueError(f'{self.name}: vmax must have length 3.')
                 vmax_vpol, vmax_hpol, vmax_total = vmax
             case None:
-                vmax_vpol = vmax_hpol = vmax_total = -max_abs
+                vmax_vpol = vmax_hpol = vmax_total = max_abs
             case _:
                 raise TypeError(
                     f'{self.name}: vmax must be a float or tuple of floats.'
@@ -2779,10 +2838,17 @@ class AnimateVideo(DataRoutine):
             )
             context.check_cancelled()
         _logger.info(f'{self.name}: Applying Gaussian blur to optical video...')
+        # Shrink the frames to the size they are drawn at before blurring them, since
+        # any additional resolution is lost when the figure is rendered.
+        full_optical_video = pdata['video/cropped_optical_video']
+        _, full_height, full_width, _ = full_optical_video.shape
+        panel_height, panel_width = self._get_optical_panel_size(extent)
+        optical_video = shrink_video(full_optical_video, panel_height, panel_width)
+        _, height, width, _ = optical_video.shape
         sigma = SKIPR_PSF_SIGMA / OPTCAM_DPIX
         blurred_optical_video = apply_gaussian_blur(
             optical_video,
-            (0, sigma, sigma, 0),
+            (0, sigma * height / full_height, sigma * width / full_width, 0),
         )
         # Animation
 
@@ -2814,7 +2880,7 @@ class AnimateVideo(DataRoutine):
             ],
             sharex=True,
             sharey=True,
-            figsize=(12, 8),
+            figsize=ANIMATE_VIDEO_FIGSIZE,
             gridspec_kw={
                 'hspace': 0,
             },
@@ -3000,21 +3066,32 @@ class AnimateVideo(DataRoutine):
                 im_opt_bounds.set_array(tile_bounds_map[i])
                 im_degraded_bounds.set_array(tile_bounds_map[i])
 
+        if savefile is not None:
+            _logger.info(f'{self.name}: Saving animation...')
+            images = [im_vpol, im_hpol, im_total, im_opt, im_degraded]
+            if show_tile_bounds:
+                images.extend([im_opt_bounds, im_degraded_bounds])
+            save_image_animation(
+                fig,
+                animation_func,
+                n_frames,
+                images,
+                savefile,
+                fps=1000 / interval_ms,
+                dpi=self.params['dpi'],
+            )
+        if not show and not self.params['keep_figure_open']:
+            plt.close(fig)
+            return None
+
         _logger.info(f'{self.name}: Creating animation...')
         an = FuncAnimation(
             fig,
             animation_func,
-            frames=total_map.shape[0],
+            frames=n_frames,
             interval=interval_ms,
             repeat_delay=repeat_delay_ms,
         )
-        if savefile is not None:
-            _logger.info(f'{self.name}: Saving animation...')
-            an.save(
-                savefile,
-                dpi=self.params['dpi'],
-                savefig_kwargs={'bbox_inches': 'tight'},
-            )
         if show:
             plt.show()
         if not self.params['keep_figure_open']:

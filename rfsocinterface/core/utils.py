@@ -45,7 +45,6 @@ from matplotlib.axes import Axes
 from matplotlib.colorbar import Colorbar
 from matplotlib.image import AxesImage
 from mpl_toolkits.axes_grid1 import make_axes_locatable
-from packaging.version import Version
 
 try:
     import thread  # type: ignore
@@ -59,11 +58,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 from git import GitError
+from matplotlib.animation import FFMpegWriter
+from matplotlib.artist import Artist
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 from PIL import Image
 from scipy import ndimage
-from scipy.signal import cheby1, resample_poly, sosfilt, sosfiltfilt
+from scipy.signal import cheby1, resample_poly, sosfilt, sosfilt_zi, sosfiltfilt
 from scipy.spatial import KDTree
 
 DEFAULT_DATA_DIRECTORY = '/data'
@@ -115,8 +117,13 @@ EDITED_RESONANCE_COLOR = 'limegreen'
 
 MAX_ATTENUATION = 31.75
 
-# First version where telescope patterns always record the initial position
-TELESCOPE_INITIAL_POSITION_VERSION = Version('1.3.0')
+# Length of the blocks filtered by decimate_in_chunks, as a multiple of their overlap
+DECIMATION_BLOCK_OVERLAPS = 8
+# Number of rows (e.g. tones) that decimate_in_chunks filters at once
+DECIMATION_ROWS = 64
+
+# Approximate amount of time-ordered data to hold in memory at once
+TIME_BLOCK_MB = 64
 
 
 class ChanmaskValue(IntEnum):
@@ -876,6 +883,10 @@ def decimate_in_chunks(dset: h5py.Dataset, out_dset, q: int, axis=-1, chunk_shap
     filter's delay varies with frequency and is generally not a whole number of output
     samples, so it cannot be removed afterwards, and the leftover error would appear
     as a pointing offset proportional to the scan speed.
+
+    The data is filtered in blocks, each extended on both sides by the length that the
+    filter takes to settle. That length grows with ``q`` and can be several times longer
+    than a chunk, so a block spans enough chunks to keep the repeated filtering small.
     """
     n = dset.shape[axis]
 
@@ -892,13 +903,21 @@ def decimate_in_chunks(dset: h5py.Dataset, out_dset, q: int, axis=-1, chunk_shap
     sos, overlap = _decimation_filter(q)
     n_out = out_dset.shape[axis]
 
+    # Use a whole number of output chunks per block where possible, so that compressed
+    # chunks are only written once
+    out_chunks = getattr(out_dset, 'chunks', None)
+    block_unit = chunk_size if out_chunks is None else out_chunks[axis] * q
+    block_size = block_unit * int(
+        np.ceil(DECIMATION_BLOCK_OVERLAPS * overlap / block_unit)
+    )
+
     # Samples [buffer_start, buffer_stop) are held in memory. Whole chunks are read
-    # so that the overlap with the neighboring chunks doesn't decompress them twice.
+    # so that the overlap with the neighboring blocks doesn't decompress them twice.
     buffer = None
     buffer_start = 0
     buffer_stop = 0
-    for start in range(0, n, chunk_size):
-        stop = min(start + chunk_size, n)
+    for start in range(0, n, block_size):
+        stop = min(start + block_size, n)
         window_start = max(0, start - overlap)
         window_stop = min(n, stop + overlap)
 
@@ -911,34 +930,33 @@ def decimate_in_chunks(dset: h5py.Dataset, out_dset, q: int, axis=-1, chunk_shap
         buffer = axis_slice(buffer, start=window_start - buffer_start, axis=axis)
         buffer_start = window_start
 
-        # Output samples whose input sample (a multiple of q) is in this chunk
+        # Output samples whose input sample (a multiple of q) is in this block
         k_start = int(np.ceil(start / q))
         k_stop = min(int(np.ceil(stop / q)), n_out)
         if k_stop <= k_start:
             continue
 
+        first = k_start * q - window_start
+        last = first + (k_stop - k_start - 1) * q
         window = axis_slice(buffer, stop=window_stop - window_start, axis=axis)
-        n_window = window.shape[axis]
+        # Only matters at the ends of the data; the rest is inside the overlap
+        padlen = min(3 * (2 * sos.shape[0] + 1), window.shape[axis] - 1)
+
+        # Filter a few rows at a time, because sosfiltfilt makes several copies
+        rows = np.moveaxis(window, axis, -1)
+        row_shape = rows.shape[:-1]
+        rows = rows.reshape(-1, rows.shape[-1])
+        dec = np.empty((rows.shape[0], k_stop - k_start), dtype=out_dset.dtype)
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', r'^Invalid value encountered in')
-            filtered = sosfiltfilt(
-                sos,
-                window,
-                axis=axis,
-                # Only matters at the ends of the data; the rest is inside the overlap
-                padlen=min(3 * (2 * sos.shape[0] + 1), n_window - 1),
-            )
+            for i in range(0, rows.shape[0], DECIMATION_ROWS):
+                filtered = sosfiltfilt(
+                    sos, rows[i : i + DECIMATION_ROWS], axis=-1, padlen=padlen
+                )
+                dec[i : i + DECIMATION_ROWS] = filtered[:, first : last + 1 : q]
 
-        first = k_start * q - window_start
-        dec = axis_slice(
-            filtered,
-            start=first,
-            stop=first + (k_stop - k_start - 1) * q + 1,
-            step=q,
-            axis=axis,
-        )
         out_sl = get_axis_slice(out_dset, start=k_start, stop=k_stop, axis=axis)
-        out_dset[out_sl] = dec
+        out_dset[out_sl] = np.moveaxis(dec.reshape(*row_shape, -1), -1, axis)
 
 
 def iterate_chunks(
@@ -952,6 +970,79 @@ def iterate_chunks(
     for chunk_start in range(0, n, chunk_size):
         chunk_end = min(chunk_start + chunk_size, n)
         yield chunk_start, chunk_end, axis_slice(x, chunk_start, chunk_end, axis=axis)
+
+
+def get_time_block_size(
+    x: npt.NDArray | h5py.Dataset, target_mb: float = TIME_BLOCK_MB
+) -> int:
+    """Return how many samples of time-ordered data to process at once.
+
+    Time is the last axis. The result is a whole number of chunks, so that iterating
+    over blocks only reads and writes each chunk once.
+    """
+    chunks = getattr(x, 'chunks', None)
+    chunk_size = 1 if chunks is None else chunks[-1]
+    bytes_per_chunk = int(np.prod(x.shape[:-1])) * x.dtype.itemsize * chunk_size
+    n_chunks = int(target_mb * 1024 * 1024) // max(bytes_per_chunk, 1)
+    return chunk_size * max(n_chunks, 1)
+
+
+def iterate_time_blocks(
+    x: npt.NDArray | h5py.Dataset,
+) -> Iterator[tuple[slice, npt.NDArray]]:
+    """Iterate over blocks of time-ordered data and their slices of the time axis."""
+    for start, stop, block in iterate_chunks(x, chunk_size=get_time_block_size(x)):
+        yield slice(start, stop), block
+
+
+def sosfiltfilt_in_chunks(
+    sos: npt.NDArray,
+    dset: npt.NDArray | h5py.Dataset,
+    out_dset: npt.NDArray | h5py.Dataset | None = None,
+):
+    """Apply :func:`scipy.signal.sosfiltfilt` along time without loading all the data.
+
+    The state of the filter is carried from one block to the next, so the result is the
+    same as filtering all of the data at once.
+
+    Arguments:
+        sos (npt.NDArray): The second-order sections of the filter.
+        dset (npt.NDArray | h5py.Dataset): The data to filter. Time is the last axis.
+        out_dset (npt.NDArray | h5py.Dataset, optional): Where to write the result.
+            Defaults to None, which overwrites `dset`.
+    """
+    if out_dset is None:
+        out_dset = dset
+    n = dset.shape[-1]
+
+    # The same padding as sosfiltfilt: an odd extension at both ends
+    n_taps = 2 * sos.shape[0] + 1
+    n_taps -= min((sos[:, 2] == 0).sum(), (sos[:, 5] == 0).sum())
+    padlen = int(3 * n_taps)
+    if n <= padlen:
+        raise ValueError(f'The data must have more than {padlen} samples to filter it.')
+    head = dset[..., : padlen + 1]
+    tail = dset[..., n - padlen - 1 :]
+    head = 2 * head[..., :1] - head[..., :0:-1]
+    tail = 2 * tail[..., -1:] - tail[..., -2::-1]
+
+    zi = sosfilt_zi(sos)
+    zi = zi.reshape(zi.shape[0], *([1] * (len(dset.shape) - 1)), 2)
+    block_size = get_time_block_size(out_dset)
+
+    # Forward
+    _, state = sosfilt(sos, head, zi=zi * head[..., :1])
+    for start in range(0, n, block_size):
+        block = slice(start, min(start + block_size, n))
+        out_dset[..., block], state = sosfilt(sos, dset[..., block], zi=state)
+    tail, _ = sosfilt(sos, tail, zi=state)
+
+    # Backward
+    _, state = sosfilt(sos, tail[..., ::-1], zi=zi * tail[..., -1:])
+    for start in reversed(range(0, n, block_size)):
+        block = slice(start, min(start + block_size, n))
+        filtered, state = sosfilt(sos, out_dset[..., block][..., ::-1], zi=state)
+        out_dset[..., block] = filtered[..., ::-1]
 
 
 def linregress_in_chunks(
@@ -1557,6 +1648,79 @@ def load_mp4_ffmpeg(
     raw_video, _ = process.communicate()
     # video = np.frombuffer(raw_video, dtype=np.uint8)
     return np.frombuffer(raw_video, np.uint8).reshape([-1, *shape, 3])
+
+
+class _CanvasFFMpegWriter(FFMpegWriter):
+    """Movie writer that sends the canvas to ffmpeg as is, without redrawing it."""
+
+    @typing.override
+    def grab_frame(self, **savefig_kwargs):
+        self._proc.stdin.write(self.fig.canvas.buffer_rgba())
+
+
+def save_image_animation(
+    fig: Figure,
+    update: Callable[[int], Any],
+    n_frames: int,
+    images: Sequence[AxesImage],
+    savefile: str | Path,
+    fps: float,
+    dpi: float,
+):
+    """Save an animation in which only the contents of images change between frames.
+
+    `Animation.save` redraws the entire figure for every frame. This draws everything
+    other than the images once, and then only draws the images on top of it for each
+    frame, which is much faster.
+
+    Within their axes, the images must be below everything else, and only the spines may
+    overlap them. Anything else drawn on top of an image will be hidden by it.
+
+    Arguments:
+        fig (Figure): The figure to animate.
+        update (Callable[[int], Any]): Function that takes the index of a frame and
+            updates the data in `images` for that frame.
+        n_frames (int): The number of frames in the animation.
+        images (Sequence[AxesImage]): Every image that is modified by `update`.
+        savefile (str | Path): The path to save the animation to.
+        fps (float): The frame rate of the animation.
+        dpi (float): The resolution of the animation in dots per inch.
+    """
+    # Draw in the same order as matplotlib: one axes at a time, images then spines
+    artists: list[Artist] = []
+    for ax in fig.axes:
+        ax_images = [im for im in images if im.axes is ax]
+        if ax_images:
+            artists.extend(sorted(ax_images, key=lambda im: im.zorder))
+            artists.extend(ax.spines.values())
+    was_animated = [artist.get_animated() for artist in artists]
+
+    # Draw on a separate canvas so this works for any backend and leaves any window
+    # displaying the figure alone
+    original_canvas = fig.canvas
+    original_dpi = fig.dpi
+    canvas = FigureCanvasAgg(fig)
+    writer = _CanvasFFMpegWriter(fps=fps)
+    try:
+        fig.set_dpi(dpi)
+        with writer.saving(fig, str(savefile), dpi):
+            # Animated artists are left out when drawing the canvas
+            for artist in artists:
+                artist.set_animated(True)
+            canvas.draw()
+            background = canvas.copy_from_bbox(fig.bbox)
+            renderer = canvas.get_renderer()
+            for i_frame in range(n_frames):
+                update(i_frame)
+                canvas.restore_region(background)
+                for artist in artists:
+                    artist.draw(renderer)
+                writer.grab_frame()
+    finally:
+        for artist, animated in zip(artists, was_animated, strict=True):
+            artist.set_animated(animated)
+        fig.set_dpi(original_dpi)
+        fig.set_canvas(original_canvas)
 
 
 def iter_mp4_frames_ffmpeg(

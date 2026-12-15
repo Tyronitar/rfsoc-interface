@@ -197,6 +197,10 @@ class ImagingWidget(TelescopeMainWidget, DataCollectionMainWidget, Ui_ImagingWid
         self.disconnect_telescope_command(f'{command}_maximum', pd.setMaximum)
         self.disconnect_telescope_command(f'{command}_progress', pd.setValue)
         self.disconnect_telescope_command(f'{command}_label', pd.setLabelText)
+        # TODO: Qt emits `canceled` whenever a progress dialog is closed, so this also
+        # sends 'stop_telescope' after every scan that finished normally. Hiding the
+        # dialog instead would avoid that, but check that nothing relies on the extra
+        # stop command before changing it.
         pd.close()
 
     def make_map(self):

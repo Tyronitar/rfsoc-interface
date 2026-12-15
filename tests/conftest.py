@@ -1,5 +1,6 @@
 """Shared testing utilities."""
 
+import os
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -9,6 +10,10 @@ import numpy as np
 import pytest
 
 from rfsocinterface.core.data import get_channel_group_name
+
+# Without a display, Qt aborts the whole test run when the first QApplication is made.
+# Draw the GUI tests offscreen instead, unless another platform was chosen.
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 FIXTURE_DIRECTORY = Path(__file__).parent.resolve() / 'test_data'
 

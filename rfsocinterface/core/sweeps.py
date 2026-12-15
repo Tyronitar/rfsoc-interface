@@ -5,9 +5,9 @@ from __future__ import annotations
 import datetime
 import logging
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from itertools import pairwise
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -18,14 +18,15 @@ import numpy.typing as npt
 from kidpy3 import RawDataFile
 from kidpy3.data_handler import Rfchan
 from kidpy3.measure import ResonatorFinder
-from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from numpy.polynomial import Polynomial
 from scipy.optimize import curve_fit
 from scipy.signal import savgol_filter
 
+from rfsocinterface.core.parallel import save_pdf_pages, split_into_slices
 from rfsocinterface.core.params import RFSoCParameters
+from rfsocinterface.core.tasks import TaskCancelled
 from rfsocinterface.core.utils import (
     BAD_RESONANCE_COLOR,
     COLLIDED_RESONANCE_COLOR,
@@ -56,6 +57,10 @@ _logger = logging.getLogger(__name__)
 DEFAULT_NCOLS = 10
 POWER_SWEEP_FRACTIONAL_FREQ_SHIFT = 1e-5
 POWER_SWEEP_NOMINAL_NON_LINEAR_POWER_DB = 0
+
+# Number of pages of plots for individual tones to make at a time in each process
+NEW_RESONANCE_PAGES_PER_GROUP = 2
+READOUT_POWER_PAGES_PER_GROUP = 2
 
 NEW_LO_SWEEP_FORMAT_DATE = '20260612'  # For backwards compatibility
 
@@ -531,6 +536,102 @@ class ResonatorData:
         if callback is not None:
             callback()
         return fit_f0, fit_qi, fit_qc
+
+
+@dataclass
+class _NewResonancePages:
+    """Pages with the new resonances near each tone, to draw in another process."""
+
+    freq: npt.NDArray  # N_tones x N_freq
+    s21: npt.NDArray  # N_tones x N_freq
+    first_tone: int
+    f0: npt.NDArray
+    old_f0: npt.NDArray | None
+    nrows: int
+    ncols: int
+
+    def draw(self) -> Iterator[Figure]:
+        """Yield the figure for each page."""
+        for page in split_into_slices(len(self.freq), self.nrows * self.ncols):
+            yield self._draw_page(page)
+
+    def _draw_page(self, page: slice) -> Figure:
+        """Draw the tones on one page."""
+        custom_lines = [
+            Line2D([0], [0], color='blue', linestyle='-'),
+            Line2D([0], [0], color='red', linestyle='-'),
+        ]
+        custom_labels = [r'$S_{21}$', 'New Resonances']
+        if self.old_f0 is not None:
+            custom_lines.append(Line2D([0], [0], color='green', linestyle='--'))
+            custom_labels.append('Old Resonances')
+
+        fig = Figure(figsize=(self.nrows * 4, self.ncols * 4))
+        axes = fig.subplots(self.nrows, self.ncols, squeeze=False).flatten()
+        for i, ax in zip(range(page.start, page.stop), axes, strict=False):
+            ax.set_title(f'Tone {self.first_tone + i + 1}')
+            this_freq = self.freq[i]
+            ax.plot(this_freq, self.s21[i], color='blue')
+            self._draw_resonances(ax, this_freq, self.f0, color='red', linestyle='-')
+            if self.old_f0 is not None:
+                self._draw_resonances(
+                    ax, this_freq, self.old_f0, color='green', linestyle='--'
+                )
+            ax.set_xlabel('Frequency (MHz)')
+            ax.set_ylabel(r'$|S_{21}|$')
+            ax.xaxis.set_major_formatter(mHz_axis_formatter)
+
+        fig.legend(
+            custom_lines,
+            custom_labels,
+            loc='lower center',
+            bbox_to_anchor=(0.5, 0.0),
+            bbox_transform=fig.transFigure,
+            ncol=len(custom_lines),
+        )
+        fig.tight_layout(rect=[0, 0.05, 1, 1])
+        # tight_layout leaves a placeholder that makes savefig draw everything twice
+        fig.set_layout_engine(None)
+        return fig
+
+    @staticmethod
+    def _draw_resonances(ax: plt.Axes, freq: npt.NDArray, f0: npt.NDArray, **kwargs):
+        """Draw a vertical line at each resonance within the range of frequencies."""
+        for resonance in f0[(freq.min() <= f0) & (f0 <= freq.max())]:
+            ax.axvline(resonance, **kwargs)
+
+
+class _SweepPlotContext:
+    """Lets `save_pdf_pages` use the callback and cancellation of a sweep."""
+
+    def __init__(
+        self,
+        data: LoSweepData | CompositeSweepData,
+        n_plots: int,
+        plots_per_group: int,
+        callback: Callable | None,
+    ):
+        self.data = data
+        self.n_plots = n_plots
+        self.plots_per_group = plots_per_group
+        self.callback = callback
+        self.n_plots_done = 0
+
+    def progress(self, value: int, **kwargs):
+        """Call the callback once for each plot that has been made."""
+        if self.callback is None:
+            return
+        # Groups can finish in any order, and some can be smaller, so this is only an
+        # estimate until all of them are done
+        n_plots_done = min(value * self.plots_per_group, self.n_plots)
+        for _ in range(n_plots_done - self.n_plots_done):
+            self.callback()
+        self.n_plots_done = n_plots_done
+
+    def check_cancelled(self):
+        """Stop if plotting the sweep was cancelled."""
+        if self.data.plotting_canceled():
+            raise TaskCancelled
 
 
 class LoSweepData:
@@ -1033,61 +1134,56 @@ class LoSweepData:
         tile_name: str = 'blind_sweep',
         savefile: str | None = None,
         callback: Callable | None = None,
+        n_workers: int | None = None,
     ):
-        """Plot the new resonances and surrounding S21 in a PDF."""
+        """Plot the new resonances and surrounding S21 in a PDF.
+
+        If it is cancelled, then the PDF isn't saved and an existing one is kept.
+
+        Arguments:
+            f0 (npt.NDArray): The new resonance frequencies, in Hz.
+            old_f0 (npt.NDArray, optional): Previous resonance frequencies to compare
+                to, in Hz. Defaults to None.
+            nrows (int, optional): Number of rows of plots on each page. Defaults to 4.
+            ncols (int, optional): Number of columns of plots on each page. Defaults
+                to 3.
+            tile_name (str, optional): Name of the tile, used for the default filename.
+            savefile (str, optional): Where to save the PDF. Defaults to None, which
+                uses the name of the tile.
+            callback (Callable, optional): Function to call once for each tone that has
+                been plotted. Defaults to None.
+            n_workers (int, optional): The most processes to use. Each one uses a few
+                hundred MB of memory. Defaults to None, which uses up to 8.
+        """
         self.reset_stop_signals()
         if savefile is None:
             savefile = f'{tile_name}_new_tones.pdf'
-        with PdfPages(savefile) as pdf:
-            custom_lines = [
-                Line2D([0], [0], color='blue', linestyle='-'),
-                Line2D([0], [0], color='red', linestyle='-'),
-            ]
-            custom_labels = [r'$S_{21}$', 'New Resonances']
-            if old_f0 is not None:
-                custom_lines.append(Line2D([0], [0], color='green', linestyle='--'))
-                custom_labels.append('Old Resonances')
-            group_size = nrows * ncols
-            stop = self.n_tones
-            group_starts = np.arange(0, stop + group_size, group_size, dtype=int)
-            for start_idx, end_idx in pairwise(group_starts):
-                fig, axes = plt.subplots(nrows, ncols, figsize=(nrows * 4, ncols * 4))
-                for i, i_tone in enumerate(range(start_idx, min(end_idx, stop))):
-                    if self._plot_canceled:
-                        plt.close(fig)
-                        return
-                    ax = np.ravel(axes)[i]
-                    ax.set_title(f'Tone {i_tone + 1}')
-                    this_freq = self.freq[i_tone]
-                    ax.plot(this_freq, self.s21[i_tone], color='blue')
-                    this_f0 = f0[(this_freq.min() <= f0) & (f0 <= this_freq.max())]
-                    for resonance in this_f0:
-                        ax.axvline(resonance, linestyle='-', color='red')
-                    if old_f0 is not None:
-                        this_old_f0 = old_f0[
-                            (this_freq.min() <= old_f0) & (old_f0 <= this_freq.max())
-                        ]
-                        for resonance in this_old_f0:
-                            ax.axvline(resonance, linestyle='--', color='green')
-                    ax.set_xlabel('Frequency (MHz)')
-                    ax.set_ylabel(r'$|S_{21}|$')
-                    ax.xaxis.set_major_formatter(mHz_axis_formatter)
-                    ax.format_coord = mHz_coordinate_formatter
-                    if callback is not None:
-                        callback()
-                fig.legend(
-                    custom_lines,
-                    custom_labels,
-                    loc='lower center',
-                    bbox_to_anchor=(0.5, 0.0),
-                    bbox_transform=fig.transFigure,
-                    ncol=3 if old_f0 is not None else 2,
-                )
-                fig.tight_layout(rect=[0, 0.05, 1, 1])
-                pdf.savefig(fig)
-                # plt.show()
-                plt.close(fig)
-                # pdb.set_trace()
+        tones_per_group = nrows * ncols * NEW_RESONANCE_PAGES_PER_GROUP
+        groups = [
+            _NewResonancePages(
+                freq=self.freq[tones],
+                s21=self.s21[tones],
+                first_tone=tones.start,
+                f0=f0,
+                old_f0=old_f0,
+                nrows=nrows,
+                ncols=ncols,
+            )
+            for tones in split_into_slices(self.n_tones, tones_per_group)
+        ]
+        try:
+            save_pdf_pages(
+                savefile,
+                groups,
+                n_workers=n_workers,
+                context=_SweepPlotContext(
+                    self, self.n_tones, tones_per_group, callback
+                ),
+                label='Plotting new resonances...',
+            )
+        except TaskCancelled:
+            _logger.debug('Canceled before finishing plotting new resonances.')
+            return
         self._plotted = True
 
     def generate_new_params_file(
@@ -1525,6 +1621,71 @@ def power_sweep_fit_function(x: npt.NDArray, amp: float, cutoff: float):
     return vals
 
 
+@dataclass
+class _ReadoutPowerPages:
+    """Pages with the fit of the optimal readout power of each tone.
+
+    Drawn in another process.
+    """
+
+    tones: npt.NDArray
+    detector_f: npt.NDArray  # Each of the following arrays has one row for each tone
+    good_powers_mask: npt.NDArray  # N_tones x N_powers
+    df: npt.NDArray  # N_tones x N_powers
+    non_linear_slope: npt.NDArray
+    power_level_non_linear: npt.NDArray
+    power_levels: npt.NDArray  # N_powers
+    nrows: int
+    ncols: int
+
+    def draw(self) -> Iterator[Figure]:
+        """Yield the figure for each page."""
+        for page in split_into_slices(len(self.tones), self.nrows * self.ncols):
+            yield self._draw_page(page)
+
+    def _draw_page(self, page: slice) -> Figure:
+        """Draw the tones on one page."""
+        fig = Figure(figsize=(self.nrows * 4, self.ncols * 4))
+        axes = fig.subplots(self.nrows, self.ncols, squeeze=False).flatten()
+        for i, ax in zip(range(page.start, page.stop), axes, strict=False):
+            this_good_power_mask = self.good_powers_mask[i]
+            this_power_levels = self.power_levels[this_good_power_mask]
+            this_df = self.df[i, this_good_power_mask]
+            ax.set_title(rf'Tone {self.tones[i]} ($f_0$ = {self.detector_f[i]})')
+            ax.scatter(this_power_levels, this_df, c='orange', marker='x')
+            ax.plot(
+                this_power_levels,
+                power_sweep_fit_function(
+                    this_power_levels,
+                    self.non_linear_slope[i],
+                    self.power_level_non_linear[i],
+                ),
+                color='blue',
+            )
+            ax.axvline(self.power_level_non_linear[i], color='red')
+            ax.set_xlabel('Power Level (dB)')
+            ax.set_ylabel('df0 / f0')
+
+        custom_lines = [
+            Line2D([0], [0], color='orange', linestyle='-'),
+            Line2D([0], [0], color='blue', linestyle='-'),
+            Line2D([0], [0], color='red', linestyle='-'),
+        ]
+        custom_labels = ['df', 'Fit', 'Max Readout Power']
+        fig.legend(
+            custom_lines,
+            custom_labels,
+            loc='lower center',
+            bbox_to_anchor=(0.5, 0.0),
+            bbox_transform=fig.transFigure,
+            ncol=3,
+        )
+        fig.tight_layout(rect=[0, 0.05, 1, 1])
+        # tight_layout leaves a placeholder that makes savefig draw everything twice
+        fig.set_layout_engine(None)
+        return fig
+
+
 class PowerSweepData(CompositeSweepData):
     """Class for storing the results of a PowerSweep."""
 
@@ -1784,8 +1945,24 @@ class PowerSweepData(CompositeSweepData):
         nrows: int = 4,
         ncols: int = 3,
         callback: Callable | None = None,
+        n_workers: int | None = None,
     ):
-        """Plot the optimal readout powers for each on-resonance tone."""
+        """Plot the optimal readout powers for each on-resonance tone.
+
+        The first page has the distribution of the optimal readout powers. If it is
+        cancelled, then the PDF isn't saved and an existing one is kept.
+
+        Arguments:
+            pdf_filename (str, optional): Where to save the PDF. Defaults to None, which
+                uses the name of the sweep's file, or else the name of the tile.
+            nrows (int, optional): Number of rows of plots on each page. Defaults to 4.
+            ncols (int, optional): Number of columns of plots on each page. Defaults
+                to 3.
+            callback (Callable, optional): Function to call once for each tone that has
+                been plotted, and once for the histogram. Defaults to None.
+            n_workers (int, optional): The most processes to use. Each one uses a few
+                hundred MB of memory. Defaults to None, which uses up to 8.
+        """
         if not self._fitted:
             raise ValueError(
                 'Cannot plot optimal readout powers. Has the sweep been fitted?'
@@ -1799,113 +1976,60 @@ class PowerSweepData(CompositeSweepData):
             else:
                 pdf_filename = f'{self.tile_name}_optimal_readout_powers.pdf'
 
-        pdf = PdfPages(pdf_filename)
-        page_size = nrows * ncols
-        fig, axes = plt.subplots(nrows, ncols, figsize=(nrows * 4, ncols * 4))
-        custom_lines = [
-            Line2D([0], [0], color='orange', linestyle='-'),
-            Line2D([0], [0], color='blue', linestyle='-'),
-            Line2D([0], [0], color='red', linestyle='-'),
-        ]
-        custom_labels = ['df', 'Fit', 'Max Readout Power']
-
-        i_plot = 0
-
-        for i_res in self.onres_ind:
-            if self._plot_canceled:
-                pdf.savefig(fig)
-                plt.close(fig)
-                pdf.close()
-                _logger.debug(
-                    'Canceled before finishing plotting optimal readut powers.'
+        onres_ind = self.onres_ind
+        tones_per_group = nrows * ncols * READOUT_POWER_PAGES_PER_GROUP
+        groups = []
+        for group in split_into_slices(onres_ind.size, tones_per_group):
+            tones = onres_ind[group]
+            groups.append(
+                _ReadoutPowerPages(
+                    tones=tones,
+                    detector_f=self.detector_f[tones],
+                    good_powers_mask=self._good_powers_mask[tones],
+                    df=self._df[tones],
+                    non_linear_slope=self._non_linear_slope[tones],
+                    power_level_non_linear=self._power_level_non_linear[tones],
+                    power_levels=self.power_levels,
+                    nrows=nrows,
+                    ncols=ncols,
                 )
-                return
-            # Start a new page if needed
-            if i_plot >= page_size:
-                # Save the current figure
-                fig.legend(
-                    custom_lines,
-                    custom_labels,
-                    loc='lower center',
-                    bbox_to_anchor=(0.5, 0.0),
-                    bbox_transform=fig.transFigure,
-                    ncol=3,
-                )
-                fig.tight_layout(rect=[0, 0.05, 1, 1])
-                pdf.savefig(fig)
-                plt.close(fig)
-
-                # Start a new figure
-                fig, axes = plt.subplots(nrows, ncols, figsize=(nrows * 4, ncols * 4))
-                i_plot = 0
-
-            this_good_power_mask = self._good_powers_mask[i_res]
-            this_power_levels = self.power_levels[this_good_power_mask]
-            this_df = self._df[i_res, this_good_power_mask]
-            this_non_linear_slope = self._non_linear_slope[i_res]
-            this_non_linear_power_level = self._power_level_non_linear[i_res]
-
-            ax = np.ravel(axes)[i_plot]
-            ax.set_title(rf'Tone {i_res} ($f_0$ = {self.detector_f[i_res]})')
-            ax.scatter(this_power_levels, this_df, c='orange', marker='x')
-            ax.plot(
-                this_power_levels,
-                power_sweep_fit_function(
-                    this_power_levels,
-                    this_non_linear_slope,
-                    this_non_linear_power_level,
-                ),
-                color='blue',
             )
-            ax.axvline(this_non_linear_power_level, color='red')
-            ax.set_xlabel('Power Level (dB)')
-            ax.set_ylabel('df0 / f0')
-            i_plot += 1
-
-            if callback is not None:
-                callback()
-
-        # Save the last page
-        fig.legend(
-            custom_lines,
-            custom_labels,
-            loc='lower center',
-            bbox_to_anchor=(0.5, 0.0),
-            bbox_transform=fig.transFigure,
-            ncol=3,
-        )
-        fig.tight_layout(rect=[0, 0.05, 1, 1])
-        pdf.savefig(fig)
-        plt.close(fig)
-
-        if self._plot_canceled:
-            _logger.debug('Canceled before finishing plotting optimal readut powers.')
-            pdf.savefig(fig)
-            plt.close(fig)
-            pdf.close()
-            return
-
-        # Histogram
-        counts, bins = np.histogram(
-            self._power_level_non_linear, bins=60, range=(-10, 10)
-        )
-        plt.figure()
-        plt.title('Optimal Readout Power Distribution')
-        plt.xlabel(
-            f'Optimal Readout Power (dB relative to nominal RFIN/RFOUT of '
-            f'{self.rfin:.2f}/{self.rfout:.2f} dB)'
-        )
-        plt.ylabel('Frequency')
-        plt.stairs(counts, bins, fill=True)
-        pdf.savefig()
-        plt.close()
-        pdf.close()
-
+        histogram = self._plot_readout_power_histogram()
         if callback is not None:
             callback()
+        try:
+            save_pdf_pages(
+                pdf_filename,
+                groups,
+                summary=[histogram],
+                n_workers=n_workers,
+                context=_SweepPlotContext(
+                    self, onres_ind.size, tones_per_group, callback
+                ),
+                label='Plotting optimal readout powers...',
+            )
+        except TaskCancelled:
+            _logger.debug('Canceled before finishing plotting optimal readut powers.')
+            return
 
         _logger.debug('Finished plotting optimal readut powers.')
         self._plotted = True
+
+    def _plot_readout_power_histogram(self) -> Figure:
+        """Plot the distribution of optimal readout powers."""
+        counts, bins = np.histogram(
+            self._power_level_non_linear, bins=60, range=(-10, 10)
+        )
+        fig = Figure()
+        ax = fig.add_subplot()
+        ax.set_title('Optimal Readout Power Distribution')
+        ax.set_xlabel(
+            f'Optimal Readout Power (dB relative to nominal RFIN/RFOUT of '
+            f'{self.rfin:.2f}/{self.rfout:.2f} dB)'
+        )
+        ax.set_ylabel('Frequency')
+        ax.stairs(counts, bins, fill=True)
+        return fig
 
     def save_to_params_file(self, target_tile_name: str) -> RFSoCParameters:
         """Save the tone powers to a params file for the specified tile."""

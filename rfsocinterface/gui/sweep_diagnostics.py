@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import matplotlib as mpl
-
-mpl.use('QtAgg')
-
 import contextlib
 import logging
 import re
@@ -952,6 +948,7 @@ class BlindSweepDialog(QDialog):
                 parent=self,
             )
             pd.setWindowTitle('Generating PDF')
+            pd.canceled.connect(self.data.cancel_plot)
             pd.setValue(0)
             pd.show()
             increment_progress = make_progress_dialog_incrementer(pd)
@@ -1379,7 +1376,7 @@ class PowerSweepDialog(QDialog):
 
         if pd.wasCanceled() or self.sweep_data.fitting_canceled():
             return False
-        pd.close()
+        pd.finish()
 
         self.sweep_data.save()
         return True
@@ -1410,7 +1407,7 @@ class PowerSweepDialog(QDialog):
 
         if pd.wasCanceled() or self.sweep_data.plotting_canceled():
             return False
-        pd.close()
+        pd.finish()
 
         # Load PDF after regenerating
         self.try_load_pdf()

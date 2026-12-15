@@ -43,6 +43,14 @@ class IncrementalProgressDialog(QProgressDialog):
         """Increase the progress by 1."""
         self.setValue(self.value() + 1)
 
+    def finish(self):
+        """Close the dialog once the work is done.
+
+        Unlike `close`, this doesn't emit `canceled`. Qt emits it whenever a progress
+        dialog is closed, which would mark the finished work as cancelled.
+        """
+        self.hide()
+
 
 def make_progress_dialog_incrementer(pd: IncrementalProgressDialog) -> Callable:
     """Create a function that increments an IncrementalProgressDialog by 1."""

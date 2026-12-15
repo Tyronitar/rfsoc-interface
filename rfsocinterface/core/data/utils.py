@@ -18,6 +18,7 @@ from numpy.polynomial import polynomial as poly
 from rfsocinterface.core.utils import (
     argclosest,
     build_interp_map,
+    iterate_time_blocks,
 )
 
 _logger = logging.getLogger(__name__)
@@ -30,8 +31,13 @@ OPTCAM_DPIX = 0.0025  # Degrees / pixel
 # optical camera aligned to tel position -> tel position + offset
 OPTCAM_OFFSET_ZA_DEG = -1.7138
 OPTCAM_OFFSET_AZ_DEG = -1.1465
-OPTCAM_OFFSET_AZ_PIX = int(OPTCAM_OFFSET_AZ_DEG / OPTCAM_DPIX)
-OPTCAM_OFFSET_ZA_PIX = int(OPTCAM_OFFSET_ZA_DEG / OPTCAM_DPIX)
+# Position of the center of the mm map in the optical image, relative to the center of
+# the image. Only used to place the image if the telescope position is unknown. Unlike
+# the offsets above, these are relative to the map and not the telescope. Measured from
+# maps of both tiles with the telescope parked (20260828 sets 1002 and 1003, and
+# 20260917 set 1007), so they are not accurate for a single tile or for beam maps.
+OPTCAM_OFFSET_AZ_PIX = 318
+OPTCAM_OFFSET_ZA_PIX = -5
 OPTCAM_HEIGHT_PIXELS = 1944
 OPTCAM_WIDTH_PIXELS = 2592
 DEFAULT_MAP_DPIX = 0.03  # Degrees / pixel
@@ -85,6 +91,9 @@ RFSOC_TIME_OFFSET_ZA = -3e-3  # -3 ms, empirically determined
 # the telescope trails the encoder while moving. Measured from the separation of the
 # beams in opposite scan directions, which is independent of the scan speed.
 AZ_BACKLASH_DEG = 0.0125
+
+# The telescope is considered to be parked if its position varies by less than this
+PARKED_TOLERANCE_DEG = 0.005
 
 
 TONES_TABLE_DTYPE = [
@@ -169,25 +178,35 @@ def compute_df_per_mK(
     return dfoverf_per_mK * detector_f * amps
 
 
-# TODO: Optimize this for chunked data
 def rotate_basis(
     in_data: h5py.Dataset,
     out_data: h5py.Dataset,
     rotation_angle: npt.NDArray,
 ):
     """Compute change of basis, rotating with the specified angle."""
-    out_data[0] = (
-        np.cos(rotation_angle)[:, np.newaxis] * in_data[0]
-        - np.sin(rotation_angle)[:, np.newaxis] * in_data[1]
-    )
-
-    out_data[1] = (
-        np.sin(rotation_angle)[:, np.newaxis] * in_data[0]
-        + np.cos(rotation_angle)[:, np.newaxis] * in_data[1]
-    )
+    cos = np.cos(rotation_angle)[:, np.newaxis]
+    sin = np.sin(rotation_angle)[:, np.newaxis]
+    for block, data in iterate_time_blocks(in_data):
+        out_data[..., block] = np.stack(
+            (cos * data[0] - sin * data[1], sin * data[0] + cos * data[1])
+        )
 
 
-# TODO: Optimize this for chunked data
+def compute_mean(data: h5py.Dataset) -> npt.NDArray:
+    """Compute the mean over time, keeping the time axis."""
+    total = np.zeros((*data.shape[:-1], 1))
+    for _, block in iterate_time_blocks(data):
+        total += np.sum(block, axis=-1, keepdims=True)
+    return total / data.shape[-1]
+
+
+def subtract_mean(data: h5py.Dataset):
+    """Subtract the mean over time from the data in place."""
+    mean = compute_mean(data)
+    for block, values in iterate_time_blocks(data):
+        data[..., block] = values - mean
+
+
 def generate_calibrated_data(
     data_IQ: h5py.Dataset,
     data_freq_diss: h5py.Dataset,
@@ -201,17 +220,15 @@ def generate_calibrated_data(
     # need to optimally weight the data based on the response
     # in each direction (assuming the noise is identical in I and Q)
     # this will then yield data_f
-    rotate_basis(
-        data_IQ[:] / adc_units_to_hz[np.newaxis, :, np.newaxis],
-        data_freq_diss,
-        IQ_to_freq_diss_angle,
-    )
-    # Finally, we need to get data_mK
-    with np.errstate(divide='ignore', invalid='ignore'):
-        data_mK[:] = np.divide(
-            data_freq_diss[0],
-            df_per_mK[:, np.newaxis],
-        )
+    cos = np.cos(IQ_to_freq_diss_angle)[:, np.newaxis]
+    sin = np.sin(IQ_to_freq_diss_angle)[:, np.newaxis]
+    for block, data in iterate_time_blocks(data_IQ):
+        i_hz, q_hz = data / adc_units_to_hz[np.newaxis, :, np.newaxis]
+        data_f = cos * i_hz - sin * q_hz
+        data_freq_diss[..., block] = np.stack((data_f, sin * i_hz + cos * q_hz))
+        # Finally, we need to get data_mK
+        with np.errstate(divide='ignore', invalid='ignore'):
+            data_mK[..., block] = np.divide(data_f, df_per_mK[:, np.newaxis])
 
 
 #
@@ -406,13 +423,9 @@ def interpolate_missing_data(
         fit_i = poly.polyfit(times - times[0], i_data.T, 4)
         fit_q = poly.polyfit(times - times[0], q_data.T, 4)
 
-        # Interpolate data between sample i-1 and i
-        dtime = (timestamp[index] - timestamp[prev_index]) / this_missed_packets
-        missing_packet_start_t = timestamp[prev_index] + dtime
-        current_t = timestamp[index]
-        missed_packet_t = np.linspace(
-            missing_packet_start_t, current_t, this_missed_packets, endpoint=False
-        )
+        # Interpolate data between sample i-1 and i. The timestamp is equally spaced and
+        # already includes the missed packets.
+        missed_packet_t = timestamp[prev_index + 1 : index]
         new_data_I = poly.polyval(missed_packet_t - times[0], fit_i)
         new_data_Q = poly.polyval(missed_packet_t - times[0], fit_q)
         new_data = np.stack((new_data_I, new_data_Q))
@@ -1154,6 +1167,44 @@ def _format_axis_stats(axis: str, stats: dict) -> str:
         f'rms residual {stats["rms_residual"] * 1e3:.2f} ms, '
         f'{stats["n_used"]}/{stats["n_pulses"]} pulses used'
     )
+
+
+def get_initial_position_from_params(params: dict) -> tuple[float, float] | None:
+    """Return the initial azimuth and zenith angle in a set of telescope parameters.
+
+    Files from before 2026-06-16 call the zenith angle `initial_ze`, and not
+    `initial_za`. Returns `None` if the position isn't in the parameters.
+    """
+    az = params.get('initial_az')
+    za = params.get('initial_za', params.get('initial_ze'))
+    if az is None or za is None:
+        return None
+    return az, za
+
+
+def get_parked_position(
+    az: npt.ArrayLike, za: npt.ArrayLike
+) -> tuple[float, float] | None:
+    """Return the position of the telescope if it was parked for the whole observation.
+
+    Arguments:
+        az (npt.ArrayLike): The azimuth of the telescope over time, in degrees. NaNs are
+            ignored.
+        za (npt.ArrayLike): The zenith angle of the telescope over time, in degrees.
+            NaNs are ignored.
+
+    Returns:
+        (tuple[float, float] | None): The azimuth and zenith angle of the telescope, or
+            `None` if it moved or there are no valid positions.
+    """
+    position = []
+    for values in (az, za):
+        finite = np.asarray(values, dtype=float)
+        finite = finite[np.isfinite(finite)]
+        if finite.size == 0 or np.ptp(finite) > PARKED_TOLERANCE_DEG:
+            return None
+        position.append(float(np.median(finite)))
+    return position[0], position[1]
 
 
 def apply_backlash(position: npt.NDArray, backlash: float) -> npt.NDArray:

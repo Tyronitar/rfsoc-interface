@@ -31,7 +31,6 @@ from rfsocinterface.core.utils import (
 )
 from rfsocinterface.gui.blit_manager import BlitManager
 
-mpl.use('QtAgg')
 mpl.rcParams['toolbar'] = 'toolbar2'
 
 
