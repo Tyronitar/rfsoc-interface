@@ -188,6 +188,8 @@ def save_pdf_pages(
     n_workers: int | None = None,
     context: TaskContext | None = None,
     label: str | None = None,
+    first_step: int = 0,
+    n_steps: int | None = None,
 ):
     """Save plots to the pages of a PDF, using several processes to draw them.
 
@@ -205,12 +207,19 @@ def save_pdf_pages(
         context (TaskContext, optional): Used to report progress after each group and to
             check for cancellation.
         label (str, optional): The label for the progress.
+        first_step (int, optional): The number of steps that the task finished before
+            this, if saving the pages is only part of it. Each group is one step.
+            Defaults to 0.
+        n_steps (int, optional): The total number of steps in the task, including the
+            groups. Defaults to None, which is `first_step` plus the number of groups.
 
     Raises:
         TaskCancelled: If the task is cancelled.
     """
     if not summary and not groups:
         raise ValueError('There are no pages to save')
+    if n_steps is None:
+        n_steps = first_step + len(groups)
 
     # Resolve links, so that the file they point to is replaced instead of the link
     path = Path(path).resolve()
@@ -233,7 +242,9 @@ def save_pdf_pages(
         progress_bar = tqdm.tqdm(results, total=len(groups), desc=label)
         for n_done, _ in enumerate(progress_bar, start=1):
             if context is not None:
-                context.progress(n_done, minimum=0, maximum=len(groups), label=label)
+                context.progress(
+                    first_step + n_done, minimum=0, maximum=n_steps, label=label
+                )
 
         try:
             _merge_pdfs(summary_paths + group_paths, unfinished_path)

@@ -72,8 +72,8 @@ class Window(QWidget):
     def create_task(self, pipeline: Pipeline, date: str, setnum: int, **kwargs):
         kwargs['close_file'] = True
         task = Task(
-            pipeline.from_consolidated_data,
-            # pipeline.from_tod,
+            pipeline.from_tod,
+            # pipeline.from_consolidated_data,
             args=(date, setnum),
             kwargs=kwargs,
             name=f'Process data from {date}_set{setnum}',
@@ -142,13 +142,13 @@ if __name__ == '__main__':
     )
 
     compute_psd = ComputeNoisePSD(
-        # PsdBasis.GAIN_PHASE,
+        PsdBasis.GAIN_PHASE,
         PsdBasis.FREQ_DISS,
         cut_time=2,
         selection_indices='all',
     )
     psd_plotter = PlotPSD(
-        # PsdBasis.GAIN_PHASE,
+        PsdBasis.GAIN_PHASE,
         PsdBasis.FREQ_DISS,
         show=False,
     )
@@ -196,18 +196,18 @@ if __name__ == '__main__':
     plot_beammap = PlotBeamMap()
 
     pipeline = Pipeline([
-        # compute_psd,
-        # psd_plotter,
+        compute_psd,
+        psd_plotter,
         # noise_removal,
-        hp_filter,
-        lp_filter,
-        clean_tod,
-        bin_tod_to_map,
+        # hp_filter,
+        # lp_filter,
+        # clean_tod,
+        # bin_tod_to_map,
         # plot_map_routine,
         # bin_tod_to_video,
         # animate_video,
-        analyze_beammap,
-        plot_beammap,
+        # analyze_beammap,
+        # plot_beammap,
     ])
 
     # date = '20260820'  # For testing normal maps
@@ -219,15 +219,15 @@ if __name__ == '__main__':
     # date = '20261001'  # For testing normal maps
     # setnum = 1006
 
-    date = '20261211'
-    setnum = 1008
+    date = '20260917'
+    setnum = 1005
 
 
     app = QApplication()
     win = Window()
     win.add_button.clicked.connect(
-        # lambda: win.create_task(pipeline, date, setnum, downsampling_factor=ds_factor)
-        lambda: win.create_task(pipeline, date, setnum)
+        lambda: win.create_task(pipeline, date, setnum, downsampling_factor=ds_factor)
+        # lambda: win.create_task(pipeline, date, setnum)
     )
 
     win.show()

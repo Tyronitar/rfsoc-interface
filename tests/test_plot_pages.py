@@ -8,7 +8,7 @@ import pikepdf
 import pytest
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 
-from rfsocinterface.analysis import beammap
+from rfsocinterface.analysis import beammap, psd
 from rfsocinterface.analysis.beammap import PlotBeamMap, _GridPage, _TonePages
 from rfsocinterface.analysis.psd import PlotPSD, PsdBasis, _TonePsdPages
 from rfsocinterface.core.sweeps import LoSweepData, PowerSweepData
@@ -149,6 +149,86 @@ def test_show_psd(show, monkeypatch, tmp_path):
     routine._run(pdata, [])  # noqa: SLF001
 
     assert shown == ([['On-Resonance Tones']] if show else [])
+    assert not plt.get_fignums()
+
+
+class _FakeContext:
+    """Records the progress."""
+
+    def __init__(self):
+        self.steps = []
+
+    def progress(self, value, *, minimum, maximum, **kwargs):
+        self.steps.append((value, minimum, maximum))
+
+    def check_cancelled(self):
+        pass
+
+
+def _all_bases_data():
+    pages = _psd_pages(slice(None))
+    group = {
+        'selection_indices': np.arange(N_TONES),
+        'freq': pages.freq,
+        'psd': pages.psd,
+    }
+    return _FakeData({f'psd/{basis}': group for basis in PsdBasis})
+
+
+def test_psd_progress_with_several_bases(monkeypatch, tmp_path):
+    """The maximum stays the same, and the progress never goes back."""
+    monkeypatch.setattr(psd, 'TONES_PER_GROUP', 2)
+    pdata = _all_bases_data()
+    pdata.folder, pdata.file_stub = tmp_path, 'data'
+    context = _FakeContext()
+    routine = PlotPSD(PsdBasis.IQ, PsdBasis.FREQ_DISS, PsdBasis.GAIN_PHASE, n_workers=1)
+    routine._run(pdata, [], context=context)  # noqa: SLF001
+
+    # One step for IQ, two for the groups of tones, and one for gain / phase
+    assert context.steps == [(i, 0, 4) for i in (0, 1, 2, 3, 3)]
+    for basis, n_pages in (('IQ', 3), ('freq_diss', 1 + N_TONES), ('gain_phase', 3)):
+        with pikepdf.open(tmp_path / f'data_psd_{basis}.pdf') as pdf:
+            assert len(pdf.pages) == n_pages
+
+
+def test_psd_savefile_with_several_bases(tmp_path):
+    """Each basis has its own file if there are several."""
+    savefile = tmp_path / 'my.psd.pdf'
+    for bases in ([PsdBasis.IQ], [PsdBasis.IQ, PsdBasis.GAIN_PHASE]):
+        routine = PlotPSD(*bases, savefile=savefile)
+        routine._run(_all_bases_data(), [])  # noqa: SLF001
+        names = {path.name for path in tmp_path.iterdir()}
+        if len(bases) == 1:
+            assert names == {'my.psd.pdf'}
+            savefile.unlink()
+    assert names == {'my.psd_IQ.pdf', 'my.psd_gain_phase.pdf'}
+
+
+@pytest.mark.parametrize('show', [True, False])
+def test_show_iq_psd(show, monkeypatch, tmp_path):
+    """Pyplot is only used if the plots are shown, once the file is saved."""
+    savefile = tmp_path / 'psd.pdf'
+    shown = []
+    made = []
+    make_figure = plt.figure
+
+    def fake_show():
+        with pikepdf.open(savefile) as pdf:
+            assert len(pdf.pages) == 3
+        shown.append([plt.figure(i).axes[0].get_title() for i in plt.get_fignums()])
+
+    def fake_figure(*args, **kwargs):
+        made.append(None)
+        return make_figure(*args, **kwargs)
+
+    plt.close('all')
+    monkeypatch.setattr(plt, 'show', fake_show)
+    monkeypatch.setattr(plt, 'figure', fake_figure)
+    routine = PlotPSD(PsdBasis.IQ, show=show, savefile=savefile)
+    routine._run(_all_bases_data(), [])  # noqa: SLF001
+
+    assert shown == ([['I', 'Q', 'Average']] if show else [])
+    assert bool(made) == show
     assert not plt.get_fignums()
 
 

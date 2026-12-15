@@ -192,11 +192,27 @@ class ComputeNoisePSD(DataRoutine):
             n_samples_per_block = n_samples
         n_freq = n_samples_per_block // 2 + 1
 
+        n_steps = len(bases) * pdata.n_chan
+        step = -1
+
         for basis in bases:
+            _logger.info(f'{self.name}: Computing {basis.value} PSD...')
             freq = np.zeros(n_freq)
             psd = np.zeros((2, selection_indices.size, n_freq))
             i_tone = 0
             for i_chan in range(pdata.n_chan):
+                if context is not None:
+                    step += 1
+                    context.progress(
+                        step,
+                        minimum=0,
+                        maximum=n_steps,
+                        label=(
+                            f'{self.name}: Computing {basis.value} PSD for '
+                            f'channel {i_chan + 1} / {pdata.n_chan}'
+                        ),
+                    )
+                    context.check_cancelled()
                 this_selection_indices = decode_tone_indices(
                     pdata, self.params['selection_indices'], i_chan=i_chan
                 )
@@ -511,6 +527,7 @@ def plot_psd_dbc_hz(
     axis_label_fontsize: int = 16,
     legend_fontsize: int = 14,
     tick_size: int = 14,
+    use_pyplot: bool = False,
 ) -> Figure | None:
     """Plot a PSD in dBc/Hz over frequency.
 
@@ -538,8 +555,8 @@ def plot_psd_dbc_hz(
             None.
         add_legend (bool, optional): Whether to add a legend to the plot. Defaults to
             True.
-        figure_kwargs (dict, optional): Keyword arguments to pass to `plt.figure` if a
-            new figure is created. Defaults to {}.
+        figure_kwargs (dict, optional): Keyword arguments to pass to the figure if a
+            new one is created. Defaults to {}.
         color (str, optional): Color to use for the PSD. Defaults to 'b'
             (blue).
         title_fontsize (int, optional): Font size for the plot title. Defaults to 16.
@@ -547,6 +564,9 @@ def plot_psd_dbc_hz(
             16.
         legend_fontsize (int, optional): Font size for the legend. Defaults to 14.
         tick_size (int, optional): Font size for the tick labels. Defaults to 14.
+        use_pyplot (bool, optional): Whether to create a new figure with pyplot, so that
+            `plt.show` displays it. It then stays in memory until it is closed with
+            `plt.close`. Defaults to False.
 
     Returns:
         (Figure | None): If no `ax` was provided, a new figure is generated to
@@ -558,7 +578,8 @@ def plot_psd_dbc_hz(
 
     # Create figure if needed
     if ax is None:
-        fig = plt.figure(**figure_kwargs)
+        make_figure = plt.figure if use_pyplot else Figure
+        fig = make_figure(**figure_kwargs)
         ax = fig.add_subplot()
 
         # Setup plot
@@ -711,7 +732,9 @@ class PlotPSD(DataRoutine):
                 on-resonance tone PSD plot will be shown.
             savefile (Path, optional): Path to save the plots to as a PDF. If None, the
                 plots will be saved to the same directory as the data with a default
-                name based on the data file. Defaults to None.
+                name based on the data file. If there are several bases, each one is
+                saved to its own file, with the basis added to the end of the name (e.g.
+                `psd.pdf` becomes `psd_IQ.pdf`). Defaults to None.
             n_workers (int, optional): The most processes to use for plotting the
                 individual tones. Each one uses a few hundred MB of memory. Defaults to
                 None, which uses up to 8.
@@ -755,9 +778,33 @@ class PlotPSD(DataRoutine):
         error_band_max_percentile = self.params['error_band_max_percentile']
         if title is None:
             title = ''
+
+        # The IQ and gain / phase plots are quick to make, so each basis is one step.
+        # Frequency / dissipation has one step for each group of individual tones.
+        basis_steps = []
         for basis in bases:
+            if basis == PsdBasis.FREQ_DISS:
+                n_tones = pdata[f'psd/{basis}']['selection_indices'].size
+                basis_steps.append(len(split_into_slices(n_tones, TONES_PER_GROUP)))
+            else:
+                basis_steps.append(1)
+        n_steps = sum(basis_steps)
+
+        for i_basis, basis in enumerate(bases):
+            first_step = sum(basis_steps[:i_basis])
+            label = f'{self.name}: Plotting {basis} PSD...'
+            _logger.info(label)
+            if context is not None:
+                context.progress(first_step, minimum=0, maximum=n_steps, label=label)
+                context.check_cancelled()
+
             if self.params['savefile'] is not None:
                 pdf_path = self.params['savefile']
+                # Otherwise, each basis would overwrite the previous one
+                if len(set(bases)) > 1:
+                    pdf_path = pdf_path.with_name(
+                        f'{pdf_path.stem}_{basis}{pdf_path.suffix}'
+                    )
             else:
                 pdf_path = pdata.folder / f'{pdata.file_stub}_psd_{basis}.pdf'
             basis_group = pdata[f'psd/{basis}']
@@ -771,42 +818,37 @@ class PlotPSD(DataRoutine):
                         ' - '.join(filter(None, (title, subtitle)))
                         for subtitle in subtitles
                     ]
-                    with PdfPages(pdf_path) as pdf:
-                        fig0 = plot_psd_dbc_hz(
-                            basis_group['freq'][:],
-                            basis_group['psd'][0],
-                            title=titles[0],
-                            label=subtitles[0],
-                            show_error_band=show_error_band,
-                            error_band_min_percentile=error_band_min_percentile,
-                            error_band_max_percentile=error_band_max_percentile,
-                        )
-                        fig1 = plot_psd_dbc_hz(
-                            basis_group['freq'][:],
-                            basis_group['psd'][1],
-                            title=titles[1],
-                            label=subtitles[1],
-                            show_error_band=show_error_band,
-                            error_band_min_percentile=error_band_min_percentile,
-                            error_band_max_percentile=error_band_max_percentile,
-                        )
-                        fig2 = plot_psd_dbc_hz(
-                            basis_group['freq'][:],
-                            np.mean(basis_group['psd'], axis=0),
-                            title=titles[2],
-                            label=subtitles[2],
-                            show_error_band=show_error_band,
-                            error_band_min_percentile=error_band_min_percentile,
-                            error_band_max_percentile=error_band_max_percentile,
-                        )
-                        pdf.savefig(fig0)
-                        pdf.savefig(fig1)
-                        pdf.savefig(fig2)
+                    freq = basis_group['freq'][:]
+                    psd = basis_group['psd'][:]
+                    figures = []
+                    try:
+                        for this_psd, this_title, subtitle in zip(
+                            (psd[0], psd[1], np.mean(psd, axis=0)),
+                            titles,
+                            subtitles,
+                            strict=True,
+                        ):
+                            fig = plot_psd_dbc_hz(
+                                freq,
+                                this_psd,
+                                title=this_title,
+                                label=subtitle,
+                                show_error_band=show_error_band,
+                                error_band_min_percentile=error_band_min_percentile,
+                                error_band_max_percentile=error_band_max_percentile,
+                                use_pyplot=self.params['show'],
+                            )
+                            figures.append(fig)
+                        with PdfPages(pdf_path) as pdf:
+                            for fig in figures:
+                                pdf.savefig(fig)
+                        # Show the plots after saving them, since resizing the windows
+                        # would also change the size of the pages
                         if self.params['show']:
                             plt.show()
-                        plt.close(fig0)
-                        plt.close(fig1)
-                        plt.close(fig2)
+                    finally:
+                        for fig in figures:
+                            plt.close(fig)
                 case PsdBasis.FREQ_DISS:
                     tones = basis_group['selection_indices'][:]
                     freq = basis_group['freq'][:]
@@ -873,6 +915,8 @@ class PlotPSD(DataRoutine):
                             n_workers=self.params['n_workers'],
                             context=context,
                             label=f'{self.name}: Plotting individual tones...',
+                            first_step=first_step,
+                            n_steps=n_steps,
                         )
                         # Show the plot after saving it, since resizing the window would
                         # also change the size of the page
