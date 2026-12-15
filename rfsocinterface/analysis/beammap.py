@@ -228,6 +228,7 @@ class AnalyzeBeamMap(DataRoutine):
                     maximum=n_tones,
                     label=label,
                 )
+                context.check_cancelled()
             this_map = map_val[i_res]
             # Pixels that weren't observed, such as the rows left empty when the pixels
             # are smaller than the scan spacing, are NaN. These have no measurement, so
