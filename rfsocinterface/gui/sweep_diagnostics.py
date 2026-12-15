@@ -1380,7 +1380,7 @@ class PowerSweepDialog(QDialog):
 
         if pd.wasCanceled() or self.sweep_data.fitting_canceled():
             return False
-        pd.close()
+        pd.finish()
 
         self.sweep_data.save()
         return True
@@ -1411,7 +1411,7 @@ class PowerSweepDialog(QDialog):
 
         if pd.wasCanceled() or self.sweep_data.plotting_canceled():
             return False
-        pd.close()
+        pd.finish()
 
         # Load PDF after regenerating
         self.try_load_pdf()
