@@ -86,6 +86,38 @@ class SubtaskRecord:
         return self.start_time is not None and self.end_time is None
 
 
+def _describe(task: Task) -> str:
+    """Name a task in the log."""
+    return f'"{task.name}" ({task.id})'
+
+
+def _log_outcome(record: TaskRecord) -> None:
+    """Log how a task ended.
+
+    Call this once, when the task gets its final status. Every outcome reaches the
+    manager, so the runner and backend don't log the errors that they report to it.
+    """
+    task = _describe(record.task)
+    after = ''
+    if record.start_time is not None:
+        after = f' after {time.time() - record.start_time:.2f} seconds'
+
+    match record.status:
+        case TaskStatus.SUCCEEDED:
+            _logger.info(f'Task {task} succeeded{after}')
+        case TaskStatus.CANCELLED:
+            reason = f': {record.error}' if record.error else ''
+            _logger.info(f'Task {task} was cancelled{after}{reason}')
+        case TaskStatus.SKIPPED:
+            _logger.warning(f'Task {task} was skipped: {record.error}')
+        case TaskStatus.FAILED:
+            # The traceback ends with the error
+            details = (record.traceback or record.error or 'Unknown error').rstrip()
+            _logger.error(f'Task {task} failed{after}: {details}')
+        case TaskStatus.UNKNOWN:
+            _logger.warning(f'Lost track of task {task}{after}: {record.error}')
+
+
 class TaskManager(QObject):
     """Widget for tracking task state and communicating with the GUI."""
 
@@ -119,20 +151,16 @@ class TaskManager(QObject):
     def _validate_dependencies(self, task: Task) -> None:
         """Check that a task's dependencies are valid."""
         if task.id in task.depends_on:
-            _logger.error(f'Task {task.id} depends on itself')
             raise ValueError('A task cannot depend on itself')
 
         missing = task.depends_on - self.records.keys()
 
         if missing:
-            msg = f'Task has unknown dependencies: {missing}'
-            _logger.error(msg)
-            raise ValueError(msg)
+            raise ValueError(f'Task has unknown dependencies: {missing}')
 
     def submit(self, task: Task) -> UUID:
         """Submit a task to the manager."""
         if task.id in self.records:
-            _logger.error(f'Cannot submit task with duplicate ID {task.id}')
             raise ValueError('Duplicate task ID')
 
         self._validate_dependencies(task)
@@ -189,6 +217,7 @@ class TaskManager(QObject):
                 record.status = TaskStatus.CANCELLED
                 record.cancel_requested = True
                 record.error = 'A dependency was cancelled'
+                _log_outcome(record)
                 self.changed.emit(record)
             elif any(
                 dep.status
@@ -201,6 +230,7 @@ class TaskManager(QObject):
             ):
                 record.status = TaskStatus.SKIPPED
                 record.error = 'A dependency did not succeed'
+                _log_outcome(record)
                 self.changed.emit(record)
 
         # Dispatch ready tasks
@@ -228,7 +258,6 @@ class TaskManager(QObject):
                 self.runner.submit(task)
                 _logger.debug(f'Dispatched task {task.id}')
             except Exception:
-                _logger.exception(f'Error occured dispatching {task.id}')
                 self._active.remove(task.id)
                 self._release_resources(task)
                 raise
@@ -254,6 +283,7 @@ class TaskManager(QObject):
                     return
                 record.cancel_requested = True
                 record.status = TaskStatus.CANCELLED
+                _log_outcome(record)
                 self.changed.emit(record)
                 self._schedule()
                 return
@@ -275,7 +305,7 @@ class TaskManager(QObject):
                         self.terminate(task_id)
                     case CancellationPolicy.DISABLED:
                         return
-        _logger.debug(f'Sucessfully cancelled task {task_id}')
+        _logger.debug(f'Requested cancellation of task {task_id}')
         # Cancel dependents
         self._schedule()
 
@@ -314,6 +344,7 @@ class TaskManager(QObject):
                     if record.status != TaskStatus.CANCELLING:
                         record.status = TaskStatus.RUNNING
                         record.start_time = event.start_time
+                        _logger.info(f'Started task {_describe(record.task)}')
                 case SubtasksDefined():
                     subtasks = {}
                     for path, name, weight in event.subtasks:
@@ -329,6 +360,10 @@ class TaskManager(QObject):
                 case SubtaskStarted():
                     subtask = record.subtasks[event.path]
                     subtask.start_time = event.start_time
+                    _logger.debug(
+                        f'Started subtask "{subtask.name}" of task '
+                        f'{_describe(record.task)}'
+                    )
                 case SubtaskFinished():
                     subtask = record.subtasks[event.path]
                     subtask.end_time = event.end_time
@@ -352,6 +387,8 @@ class TaskManager(QObject):
                         record.status = TaskStatus.FAILED
                     record.error = event.error
 
+            if record.status in TERMINAL_STATUSES:
+                _log_outcome(record)
             self.changed.emit(record)
 
         # Handle workers that have exited and been cleaned up by the backend
@@ -376,6 +413,7 @@ class TaskManager(QObject):
                         f'Worker exited with code {exit_info.exit_code} '
                         'without reporting a terminal outcome'
                     )
+                _log_outcome(record)
             self.changed.emit(record)
 
         # Release resources
@@ -392,10 +430,14 @@ class TaskManager(QObject):
         self, command: BackendCommandType, task_id: UUID, error: str, traceback: str
     ):
         """Handle failed commands sent to the runner."""
-        _logger.debug(f'Command {command.name} for task {task_id} failed')
         record = self.records.get(task_id)
 
         if record is None or record.status in TERMINAL_STATUSES:
+            # Likely harmless, such as cancelling a task that just finished
+            _logger.debug(
+                f'{command.name} failed for task {task_id}, which already ended: '
+                f'{error}'
+            )
             return
 
         match command:
@@ -405,10 +447,15 @@ class TaskManager(QObject):
                 record.traceback = traceback
                 self._active.discard(task_id)
                 self._release_resources(record.task)
+                _log_outcome(record)
             case BackendCommandType.CANCEL | BackendCommandType.TERMINATE:
                 # TODO: Report cancellation error to the GUI
                 record.error = error
                 record.traceback = traceback
+                _logger.error(
+                    f'{command.name} failed for task {_describe(record.task)}: '
+                    f'{traceback.rstrip()}'
+                )
 
         self.changed.emit(record)
         self._schedule()
@@ -417,17 +464,16 @@ class TaskManager(QObject):
     def _handle_fatal_error(self, error: str, traceback: str):
         """Handle fatal errors reported by the runner."""
         # TODO: Mark affected tasks as failed or indicate unknown execution state
-        _logger.debug('Manager received fatal error from receiver')
         for record in self.records.values():
             if record.worker_exited:
                 continue
 
+            record.error = f'Backend failure: {error}'
+            record.traceback = traceback
             if record.status not in TERMINAL_STATUSES:
                 # Backend crashed before verfiying that the task was completed
                 record.status = TaskStatus.UNKNOWN
-
-            record.error = f'Backend failure: {error}'
-            record.traceback = traceback
+                _log_outcome(record)  # The runner logs the traceback
             self.changed.emit(record)
 
     @Slot(object, object)

@@ -36,6 +36,14 @@ class BackendCommand:
     task_id: UUID | None = None
     task: Task | None = None
 
+    def __str__(self) -> str:
+        """Describe the command, without the task's arguments since they can be huge."""
+        if self.task is not None:
+            return f'{self.kind.name} for task "{self.task.name}" ({self.task_id})'
+        if self.task_id is not None:
+            return f'{self.kind.name} for task {self.task_id}'
+        return self.kind.name
+
 
 class BackendRunner(QObject):
     """Execute backend operations outside the GUI thread."""
@@ -165,15 +173,13 @@ class BackendRunner(QObject):
 
                 try:
                     self._execute(command)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
+                    # The manager logs the error
                     self.command_failed.emit(
                         command.kind,
                         command.task_id,
                         f'{type(exc).__name__}: {exc}',
                         traceback.format_exc(),
-                    )
-                    _logger.exception(
-                        f'Error encountered when executing command {command}'
                     )
 
             # Drain additional commands without waiting.
@@ -191,15 +197,13 @@ class BackendRunner(QObject):
 
                 try:
                     self._execute(command)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
+                    # The manager logs the error
                     self.command_failed.emit(
                         command.kind,
                         command.task_id,
                         f'{type(exc).__name__}: {exc}',
                         traceback.format_exc(),
-                    )
-                    _logger.exception(
-                        f'Error encountered when executing command {command}'
                     )
 
             update = self.backend.poll()

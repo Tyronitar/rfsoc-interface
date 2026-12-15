@@ -132,6 +132,9 @@ class MultiprocessingWorkerHandle:
     ipc_failure_at: float | None = None
     """The time that IPC failure was detected, if it did."""
 
+    recovery_timed_out: bool = False
+    """Whether the worker took too long to exit after the IPC failure."""
+
     def is_alive(self) -> bool:
         """Whether the process is still alive."""
         return self.process.is_alive()
@@ -204,12 +207,9 @@ def receive_worker_events(
                 )
             if event.task_id != task_id:
                 raise ValueError(
-                    f'Event task ID mismatch: expected {task_id}, received {event.id}.',
+                    f'Event task ID mismatch: expected {task_id}, received '
+                    f'{event.task_id}.',
                 )
-            _logger.debug(
-                f'Received event of type {event.__class__.__name__} from task '
-                f'{event.task_id}'
-            )
             updates.put(
                 ReceiverUpdate(
                     task_id=task_id,
@@ -267,7 +267,6 @@ class MultiprocessingBackend:
             process.close()
             send_conn.close()
             recv_conn.close()
-            _logger.exception('Error encountered when starting worker process')
             raise
         else:
             send_conn.close()
@@ -304,7 +303,6 @@ class MultiprocessingBackend:
                 handle.conn.close()
                 handle.process.close()
 
-            _logger.exception('Error encountered when starting receiver')
             raise
         else:
             _logger.debug(f'Succesfully started receiver for task {task.id}')
@@ -372,7 +370,9 @@ class MultiprocessingBackend:
 
             elapsed = now - handle.ipc_failure_at
 
-            if elapsed >= self.ipc_failure_grace:
+            # This is checked on every poll, so only handle and log it once
+            if elapsed >= self.ipc_failure_grace and not handle.recovery_timed_out:
+                handle.recovery_timed_out = True
                 msg = (
                     f'Worker for task {task_id} took too long to recover '
                     'from IPC failure. '
@@ -384,7 +384,7 @@ class MultiprocessingBackend:
                 else:
                     # Otherwise, keep supervision of the worker until it exits
                     msg += 'Keeping supervision until worker exits.'
-                _logger.debug(msg)
+                _logger.warning(msg)
 
         # Reconcile worker process exits.
         for task_id, handle in list(self.workers.items()):
@@ -464,12 +464,16 @@ class MultiprocessingBackend:
             time.sleep(2e-2)
 
         # Forcefully stop workers that did not exit.
-        for handle in self.workers.values():
+        for task_id, handle in self.workers.items():
             if (
                 handle.process.is_alive()
                 and handle.cancellation_policy == CancellationPolicy.TERMINATE
             ):
                 handle.process.terminate()
+                _logger.warning(
+                    f'Forcibly terminated worker for task {task_id}, which did not '
+                    'exit within the shutdown grace period'
+                )
 
         # Join exited worker processes
         for handle in self.workers.values():
@@ -612,7 +616,6 @@ class ThreadingBackend:
             thread.start()
         except BaseException:
             del self.workers[task.id]
-            _logger.exception('Error encountered when starting worker thread')
             raise
         _logger.debug(f'Succesfully started worker thread for task {task.id}')
 

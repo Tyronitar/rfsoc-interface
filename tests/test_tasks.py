@@ -1,6 +1,8 @@
 """Tests for running backend tasks."""
 
+import logging
 import os
+import queue
 import threading
 import time
 import typing
@@ -28,7 +30,9 @@ from rfsocinterface.core.tasks import (
     TaskStatus,
     ThreadingBackend,
 )
+from rfsocinterface.core.tasks.backend import receive_worker_events
 from rfsocinterface.core.tasks.context import TaskContext, TaskProgress
+from rfsocinterface.core.tasks.task import Started
 
 
 def check_record(
@@ -930,3 +934,89 @@ def test_subtask_failure_events(qtbot, manager):
     assert first.progress.value == 25  # No automatic completion on failure
     assert second.start_time is None
     assert second.progress is None
+
+
+#
+# Logging tests
+#
+
+TASKS_LOGGER = 'rfsocinterface.core.tasks'
+
+
+def many_updates_task(array, context: TaskContext):
+    """Task that reports its progress many times."""
+    for i in range(50):
+        context.progress(i, minimum=0, maximum=50)
+        context.eta(50 - i)
+    return array.size
+
+
+@pytest.mark.integration
+def test_success_log(qtbot, manager, caplog):
+    """The outcome is logged, but not each update or the arguments."""
+    caplog.set_level(logging.DEBUG, logger=TASKS_LOGGER)
+    task = Task(
+        target=many_updates_task,
+        args=(np.full(5, 12345),),
+        name='Updates',
+        with_context=True,
+    )
+    manager.submit(task)
+    wait_for_task(qtbot, manager, task.id)
+
+    info = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
+    assert len(info) == 2
+    assert info[0] == f'Started task "Updates" ({task.id})'
+    assert info[1].startswith(f'Task "Updates" ({task.id}) succeeded after ')
+    assert len(caplog.records) < 20
+    assert '12345' not in caplog.text
+
+
+@pytest.mark.integration
+def test_failure_is_logged_once(qtbot, manager, caplog):
+    """An exception in a task is logged once, with its traceback."""
+    caplog.set_level(logging.DEBUG, logger=TASKS_LOGGER)
+    task = Task(target=exception_task, name='Broken')
+    manager.submit(task)
+    wait_for_task(qtbot, manager, task.id)
+
+    (record,) = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert record.levelno == logging.ERROR
+    assert '"Broken"' in record.getMessage()
+    assert 'in exception_task' in record.getMessage()
+
+
+@pytest.mark.integration
+def test_start_failure_is_logged_once(qtbot, caplog):
+    """Only the manager logs that a worker could not be started."""
+    caplog.set_level(logging.DEBUG, logger=TASKS_LOGGER)
+    manager = TaskManager(MultiprocessingBackend(ipc_failure_grace=0.2))
+    task = Task(target=lambda: None)  # Can't be pickled
+    try:
+        manager.submit(task)
+        qtbot.waitUntil(
+            lambda: manager.records[task.id].status == TaskStatus.FAILED, timeout=5000
+        )
+    finally:
+        manager.close()
+        assert manager.runner.wait(timeout=5)
+
+    (record,) = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert record.name == f'{TASKS_LOGGER}.manager'
+    assert 'Traceback' in record.getMessage()
+
+
+def test_event_from_wrong_task():
+    """The error says which task the event was from."""
+
+    class FakeConnection:
+        def recv(self):
+            return event
+
+    event = Started(uuid4())
+    updates = queue.Queue()
+    receive_worker_events(uuid4(), FakeConnection(), updates)
+    update = updates.get_nowait()
+    assert update.status == ReceiverStatus.ERROR
+    assert update.error.startswith('ValueError: Event task ID mismatch')
+    assert str(event.task_id) in update.error
