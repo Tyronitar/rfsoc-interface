@@ -1115,7 +1115,7 @@ class PlotMap(DataRoutine):
     """
 
     name = 'PlotMap'
-    version = '3.2.0'
+    version = '3.2.1'
 
     requires: ClassVar[set] = {
         '/map',
@@ -1906,7 +1906,7 @@ class BinTODIntoVideo(DataRoutine):
     """
 
     name = 'BinTODIntoVideo'
-    version = '3.2.1'
+    version = '3.2.2'
     progress_weight = 3.0
 
     produces: ClassVar[set] = {
@@ -2616,7 +2616,7 @@ class AnimateVideo(DataRoutine):
     """
 
     name = 'AnimateVideo'
-    version = '2.1.0'
+    version = '2.2.0'
     progress_weight = 4.0
 
     requires: ClassVar[set] = {

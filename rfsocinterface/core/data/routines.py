@@ -538,7 +538,7 @@ class CutoffFilter(DataRoutine):
     """
 
     name = 'CutoffFilter'
-    version = '2.0.0'
+    version = '2.0.1'
     progress_weight = 0.5
 
     def __init__(
@@ -833,7 +833,7 @@ class RemoveElectronicsNoise(DataRoutine):
     """
 
     name = 'RemoveElectronicsNoise'
-    version = '2.0.1'
+    version = '2.0.2'
 
     def __init__(
         self,

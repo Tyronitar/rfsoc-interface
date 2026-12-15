@@ -512,7 +512,7 @@ class PlotBeamMap(DataRoutine):
     """Plot a beam map, post-analysis."""
 
     name = 'PlotBeamMap'
-    version = '2.2.0'
+    version = '2.3.0'
 
     requires: ClassVar[set[str]] = {
         '/map',

@@ -47,7 +47,7 @@ class CheckFocus(DataRoutine):
     """
 
     name = 'CheckFocus'
-    version = '2.0.1'
+    version = '2.0.2'
 
     produces: ClassVar[set] = {
         '/focus',
