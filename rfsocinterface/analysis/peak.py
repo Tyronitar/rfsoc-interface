@@ -409,7 +409,8 @@ class CheckFocus(DataRoutine):
                 pages.append(
                     _PeakPage(
                         title=(
-                            f'{tile_name} - Tone {i_tone_relative} Peak Finding '
+                            f'{tile_name}\n'
+                            f'Tone {i_tone_relative} Peak Finding '
                             f'(Polarization {pdata.detector_pol[i_res_abs]})'
                         ),
                         direction=primary_direction,
