@@ -934,7 +934,7 @@ class LoSweepData:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             res = executor.map(
                 simple_derivative_fits,
-                (self.df for _ in range(self.n_good_tones)),
+                (self.df for _ in range(self.non_offres_ind.size)),
                 self.freq[self.non_offres_ind, :],
                 self.detector_f[self.non_offres_ind],
                 self.s21[self.non_offres_ind, :],
