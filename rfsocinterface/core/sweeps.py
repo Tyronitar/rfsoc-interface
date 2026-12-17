@@ -847,7 +847,6 @@ class LoSweepData:
         """Indices of non-off-resonance tones."""
         return np.argwhere(self.chanmask != ChanmaskValue.OFF_RESONANCE).flatten()
 
-
     @property
     def offres_ind(self) -> npt.NDArray:
         """Indices of off-resonance tones."""

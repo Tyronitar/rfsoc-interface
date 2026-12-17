@@ -86,8 +86,8 @@ class Window(QWidget):
     def create_task(self, pipeline: Pipeline, date: str, setnum: int, **kwargs):
         kwargs['close_file'] = True
         task = Task(
-            pipeline.from_tod,
-            # pipeline.from_consolidated_data,
+            # pipeline.from_tod,
+            pipeline.from_consolidated_data,
             args=(date, setnum),
             kwargs=kwargs,
             name=f'Process data from {date}_set{setnum}',
@@ -159,6 +159,16 @@ if __name__ == '__main__':
         dataset=dataset,
     )
 
+    noise_removal_lp_filt_freq_offres = 0  # Filter disabled if set to 0
+    noise_removal_lp_filt_freq_onres = 0  # Filter disabled if set to 0
+    noise_removal_offres = RemoveElectronicsNoise(
+        template_selection_indices='offres',
+        lp_filt_freq=noise_removal_lp_filt_freq_offres,
+    )
+    noise_removal_onres = RemoveElectronicsNoise(
+        template_selection_indices='onres',
+        lp_filt_freq=noise_removal_lp_filt_freq_onres,
+    )
     compute_psd = ComputeNoisePSD(
         PsdBasis.GAIN_PHASE,
         PsdBasis.FREQ_DISS,
@@ -214,13 +224,22 @@ if __name__ == '__main__':
     plot_beammap = PlotBeamMap()
 
     pipeline = Pipeline([
-        # compute_psd,
-        # psd_plotter,
-        # noise_removal,
+        noise_removal_offres,
+        noise_removal_onres,
         hp_filter,
         lp_filter,
         clean_tod,
-        check_focus,
+        bin_tod_to_map,
+        analyze_beammap,
+        plot_beammap,
+
+        # compute_psd,
+        # psd_plotter,
+        # noise_removal,
+        # hp_filter,
+        # lp_filter,
+        # clean_tod,
+        # check_focus,
         # bin_tod_to_map,
         # plot_map_routine,
         # bin_tod_to_video,
@@ -247,10 +266,15 @@ if __name__ == '__main__':
 
     app = QApplication()
     win = Window()
-    win.add_button.clicked.connect(
-        lambda: win.create_task(pipeline, date, setnum, downsampling_factor=ds_factor)
-        # lambda: win.create_task(pipeline, date, setnum)
-    )
+
+    date = '20261211'
+    for setnum in [1006, 1007, 1008]:
+        win.create_task(pipeline, date, setnum)
+
+    # win.add_button.clicked.connect(
+    #     # lambda: win.create_task(pipeline, date, setnum, downsampling_factor=ds_factor)
+    #     lambda: win.create_task(pipeline, date, setnum)
+    # )
 
     win.show()
     app.exec()

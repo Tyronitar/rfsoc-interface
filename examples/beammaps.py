@@ -780,21 +780,21 @@ if __name__ == '__main__':
         r0=0.0,
     )
     analyze_beammap = AnalyzeBeamMap()
-    plot_beammap = PlotBeamMap(dpi=100)
+    plot_beammap = PlotBeamMap()
 
     pipeline = Pipeline([
-        noise_removal_offres,
-        noise_removal_onres,
-        hp_filter,
-        lp_filter,
-        clean_tod,
-        bin_tod_to_map,
+        # noise_removal_offres,
+        # noise_removal_onres,
+        # hp_filter,
+        # lp_filter,
+        # clean_tod,
+        # bin_tod_to_map,
         analyze_beammap,
         plot_beammap,
     ])
 
-    date = '20261105'
-    setnum = 1001
+    date = '20261216'
+    setnum = 1005
 
 
     # tod_file = '/data/20261028/20261028_Device_aSi1_Channel2_telescope_275mK_20260804_TOD_set1001.h5'
@@ -807,8 +807,15 @@ if __name__ == '__main__':
 
     # pdata, _ = pipeline.from_tod(date, setnum, ds_factor, use_pps=True)
     # pdata, _ = pipeline.from_consolidated_data(date, setnum)
-    pdata = ProcessedData.load(date, setnum)
+    # pdata = ProcessedData.load(date, setnum)
     # pipeline.run(pdata)
+
+    date = '20261211'
+    for setnum in [1006, 1007, 1008]:
+        pdata = ProcessedData.load(date, setnum)
+        pipeline.run(pdata)
+        pdata.close()
+
 
     # pdata.print_history()
     # pdb.set_trace()
@@ -821,11 +828,11 @@ if __name__ == '__main__':
     # plt.imshow(pdata['map/map_val'][300], extent=get_extent(pdata['map/map_az'][:], pdata['map/map_za'][:], 0.02))
     # plt.show()
     # pdb.set_trace()
-    plot_one_beammap(
-        pdata,
-        plot_beammap,
-        213,
-    )
+    # plot_one_beammap(
+    #     pdata,
+    #     plot_beammap,
+    #     213,
+    # )
     # za_range = (88.5, 88.8)
     # tel_za = pdata.get_telescope_za(0)[:]
     # pickup_samples = np.argwhere((za_range[0] <= tel_za) & (tel_za <= za_range[1])).flatten()

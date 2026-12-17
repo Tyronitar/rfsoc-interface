@@ -6,7 +6,7 @@ from rfsocinterface.core.data import ProcessedData
 
 def save_beammap(date, setnum, filename):
     pdata = ProcessedData.load(date, setnum, 'r')
-    with h5py.File(filename, 'w') as f:
+    with h5py.File(pdata.folder / filename, 'w') as f:
         map_group = f.create_group('map')
         pdata.file.copy('map/map_val', map_group)
         pdata.file.copy('map/map_az', map_group)
@@ -65,4 +65,9 @@ if __name__ == '__main__':
     save_beammap(date, 1006, '20261211_set1006_tile2_source_off.h5')
     save_beammap(date, 1007, '20261211_set1007_tile2_H_pol.h5')
     save_beammap(date, 1008, '20261211_set1008_tile2_V_pol.h5')
+
+    date = '20261216'
+    save_beammap(date, 1002, '20261216_set1002_tile3_V_pol.h5')
+    save_beammap(date, 1003, '20261216_set1003_tile3_source_off.h5')
+    save_beammap(date, 1005, '20261216_set1005_tile3_H_pol.h5')
 

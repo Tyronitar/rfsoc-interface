@@ -47,7 +47,7 @@ if __name__ == '__main__':
 
     check_focus = CheckFocus(
         'az',
-        [170],
+        [749],
         dataset=dataset,
     )
 
@@ -77,7 +77,7 @@ if __name__ == '__main__':
     bin_tod_to_map = BinTODIntoMap(
         hp_filter_freq=hp_filter_freq,
         lp_filter_freq=lp_filter_freq,
-        beam_map_mode=True,
+        beam_map_mode=False,
         dataset=dataset,
         az_trim=0,
         za_trim=0,
@@ -112,21 +112,21 @@ if __name__ == '__main__':
     plot_beammap = PlotBeamMap()
 
     pipeline = Pipeline([
-        # noise_removal_offres,
-        # noise_removal_onres,
+        noise_removal_offres,
+        noise_removal_onres,
         # noise_removal,
-        # hp_filter,
-        # lp_filter,
-        # clean_tod,
+        hp_filter,
+        lp_filter,
+        clean_tod,
+        # check_focus,
         # compute_psd,
         # psd_plotter,
         bin_tod_to_map,
-        # plot_map_routine,
+        plot_map_routine,
         # bin_tod_to_video,
         # animate_video,
-        # find_fwhm,
-        analyze_beammap,
-        plot_beammap,
+        # analyze_beammap,
+        # plot_beammap,
     ])
 
     # date = '20260820'  # For testing normal maps
@@ -138,27 +138,27 @@ if __name__ == '__main__':
     # date = '20261001'  # For testing normal maps
     # setnum = 1006
 
-    date = '20260917'
-    setnum = 1005
+    date = '20261216'
+    setnum = 1007
 
 
-    # pdata, _ = pipeline.from_tod(date, setnum, ds_factor, use_pps=True)
+    pdata, _ = pipeline.from_tod(date, setnum, ds_factor, use_pps=True)
     # pdata, _ = pipeline.from_consolidated_data(date, setnum)
-    pdata = ProcessedData.load(date, setnum)
+    # pdata = ProcessedData.load(date, setnum)
 
     # bin_tod_to_map.apply(pdata)
     # plot_map_routine.apply(pdata)
-    plot_map_routine = PlotMap(
-        show=True,
-        # max_abs_threshold=0.4,
-        channel=1,
-        # show_optical_overlay=True,
-        vmin=-500,
-        vmax=500,
-        overwrite=False,
-    )
-    plot_map_routine.apply(pdata)
-    pdb.set_trace()
+    # plot_map_routine = PlotMap(
+    #     show=True,
+    #     # max_abs_threshold=0.4,
+    #     channel=1,
+    #     # show_optical_overlay=True,
+    #     vmin=-500,
+    #     vmax=500,
+    #     overwrite=False,
+    # )
+    # plot_map_routine.apply(pdata)
+    # pdb.set_trace()
 
     # compute_psd.apply(pdata)
     # psd_plotter.apply(pdata)
