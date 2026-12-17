@@ -81,7 +81,7 @@ if __name__ == '__main__':
         dataset=dataset,
         az_trim=0,
         za_trim=0,
-        dpix=0.03,
+        dpix=0.02,
         r0=0.0,
     )
     plot_map_routine = PlotMap(
@@ -90,8 +90,8 @@ if __name__ == '__main__':
         keep_figure_open=False,
         channel=None,
         # show_optical_overlay=True,
-        # vmin=-400,
-        # vmax=400,
+        # vmin=-5e-7,
+        # vmax=5e-7,
         overwrite=True,
         )
     bin_tod_to_video = BinTODIntoVideo(
@@ -138,16 +138,34 @@ if __name__ == '__main__':
     # date = '20261001'  # For testing normal maps
     # setnum = 1006
 
-    date = '20261216'
-    setnum = 1007
+    date = '20261217'
+    setnum = 1012
 
 
-    pdata, _ = pipeline.from_tod(date, setnum, ds_factor, use_pps=True)
+    # pdata, _ = pipeline.from_tod(date, setnum, ds_factor, use_pps=True)
     # pdata, _ = pipeline.from_consolidated_data(date, setnum)
-    # pdata = ProcessedData.load(date, setnum)
+    pdata = ProcessedData.load(date, setnum)
+    # pipeline.run(pdata)
 
-    # bin_tod_to_map.apply(pdata)
-    # plot_map_routine.apply(pdata)
+    bin_tod_to_map.apply(pdata)
+    plot_map_routine.apply(pdata)
+
+    # plt.figure()
+    # az = pdata.get_telescope_az(0)[:]
+    # za = pdata.get_telescope_za(0)[:]
+    # det_az = pdata.get_detector_az(0)[:]
+    # det_za = pdata.get_detector_za(0)[:]
+    # plt.scatter(az, za, s=1)
+    # plt.gca().set_aspect('equal')
+    # plt.gca().invert_yaxis()
+    # plt.figure()
+    # i = 500 
+    # plt.scatter(az[i], za[i], c='k')
+    # plt.scatter(det_az[pdata.onres_ind, i], det_za[pdata.onres_ind, i], c='r')
+    # plt.gca().set_aspect('equal')
+    # plt.gca().invert_yaxis()
+    # plt.show()
+    # pdb.set_trace()
     # plot_map_routine = PlotMap(
     #     show=True,
     #     # max_abs_threshold=0.4,

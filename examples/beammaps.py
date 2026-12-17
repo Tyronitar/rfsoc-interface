@@ -783,18 +783,18 @@ if __name__ == '__main__':
     plot_beammap = PlotBeamMap()
 
     pipeline = Pipeline([
-        # noise_removal_offres,
-        # noise_removal_onres,
-        # hp_filter,
-        # lp_filter,
-        # clean_tod,
-        # bin_tod_to_map,
+        noise_removal_offres,
+        noise_removal_onres,
+        hp_filter,
+        lp_filter,
+        clean_tod,
+        bin_tod_to_map,
         analyze_beammap,
         plot_beammap,
     ])
 
-    date = '20261216'
-    setnum = 1005
+    date = '20261217'
+    setnum = 1012
 
 
     # tod_file = '/data/20261028/20261028_Device_aSi1_Channel2_telescope_275mK_20260804_TOD_set1001.h5'
@@ -806,15 +806,15 @@ if __name__ == '__main__':
     #     sweep.append_to_TOD(tod_file)
 
     # pdata, _ = pipeline.from_tod(date, setnum, ds_factor, use_pps=True)
-    # pdata, _ = pipeline.from_consolidated_data(date, setnum)
+    pdata, _ = pipeline.from_consolidated_data(date, setnum)
     # pdata = ProcessedData.load(date, setnum)
     # pipeline.run(pdata)
 
-    date = '20261211'
-    for setnum in [1006, 1007, 1008]:
-        pdata = ProcessedData.load(date, setnum)
-        pipeline.run(pdata)
-        pdata.close()
+    # date = '20261211'
+    # for setnum in [1006, 1007, 1008]:
+    #     pdata = ProcessedData.load(date, setnum)
+    #     pipeline.run(pdata)
+    #     pdata.close()
 
 
     # pdata.print_history()
