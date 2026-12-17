@@ -215,11 +215,11 @@ class AnalyzeBeamMap(DataRoutine):
         maxfev = self.params['maxfev']
         max_radius = self.params['max_radius']
 
-        n_tones = pdata.onres_ind.size
+        n_tones = pdata.non_offres_ind.size
 
-        label = f'{self.name}: Analyzing on-resonance beams...'
+        label = f'{self.name}: Analyzing beams...'
         _logger.info(label)
-        pbar = tqdm.tqdm(pdata.onres_ind, desc=label)
+        pbar = tqdm.tqdm(pdata.non_offres_ind, desc=label)
         for i, i_res in enumerate(pbar):
             if context is not None:
                 context.progress(
@@ -632,7 +632,7 @@ class PlotBeamMap(DataRoutine):
         tones_to_plot = (
             np.arange(pdata.total_tones, dtype=int)
             if self.params['show_all']
-            else pdata.onres_ind
+            else pdata.non_offres_ind
         )
 
         savefile = self.params['savefile']
