@@ -85,9 +85,9 @@ if __name__ == '__main__':
         r0=0.0,
     )
     plot_map_routine = PlotMap(
-        show=True,
+        show=False,
         # max_abs_threshold=0.4,
-        keep_figure_open=False,
+        keep_figure_open=True,
         channel=None,
         # show_optical_overlay=True,
         # vmin=-5e-7,
@@ -138,17 +138,23 @@ if __name__ == '__main__':
     # date = '20261001'  # For testing normal maps
     # setnum = 1006
 
-    date = '20261217'
-    setnum = 1012
+    date = '20261218'
+    setnum = 1007
 
 
     # pdata, _ = pipeline.from_tod(date, setnum, ds_factor, use_pps=True)
     # pdata, _ = pipeline.from_consolidated_data(date, setnum)
-    pdata = ProcessedData.load(date, setnum)
+    # pdata = ProcessedData.load(date, setnum)
     # pipeline.run(pdata)
 
-    bin_tod_to_map.apply(pdata)
-    plot_map_routine.apply(pdata)
+    pdata_1= ProcessedData.load(date, 1002)
+    pdata_2 = ProcessedData.load(date, 1001)
+    bin_tod_to_map.apply(pdata_1)
+    bin_tod_to_map.apply(pdata_2)
+    plot_map_routine.apply(pdata_1)
+    plot_map_routine.apply(pdata_2)
+    plt.show()
+    pdb.set_trace()
 
     # plt.figure()
     # az = pdata.get_telescope_az(0)[:]

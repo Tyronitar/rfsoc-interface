@@ -793,8 +793,8 @@ if __name__ == '__main__':
         plot_beammap,
     ])
 
-    date = '20261217'
-    setnum = 1012
+    date = '20261218'
+    setnum = 1004
 
 
     # tod_file = '/data/20261028/20261028_Device_aSi1_Channel2_telescope_275mK_20260804_TOD_set1001.h5'
@@ -806,8 +806,11 @@ if __name__ == '__main__':
     #     sweep.append_to_TOD(tod_file)
 
     # pdata, _ = pipeline.from_tod(date, setnum, ds_factor, use_pps=True)
-    pdata, _ = pipeline.from_consolidated_data(date, setnum)
-    # pdata = ProcessedData.load(date, setnum)
+    # pdata, _ = pipeline.from_consolidated_data(date, setnum)
+    pdata = ProcessedData.load(date, setnum)
+
+    pdata.print_history(True)
+    pdb.set_trace()
     # pipeline.run(pdata)
 
     # date = '20261211'
